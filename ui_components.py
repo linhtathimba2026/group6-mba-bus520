@@ -24,7 +24,6 @@ def inject_custom_css() -> None:
     st.markdown(
         f"""
         <style>
-        /* Import clean professional sans-serif font */
         @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
 
         html, body, [class*="css"] {{
@@ -192,8 +191,12 @@ def inject_custom_css() -> None:
     )
 
 
-def render_top_header_and_kpis() -> None:
-    """Render the main dashboard title, subtitle, and 5 standardized mandate KPI cards."""
+def render_top_header_and_kpis(include_universe: bool = True) -> None:
+    """Render main dashboard header and top-level KPI cards.
+
+    - Section 01 (include_universe=False): Renders 4 balanced full-width KPI cards.
+    - Sections 02–04 (include_universe=True): Renders 5 KPI cards including Investment Universe.
+    """
     st.markdown(
         f"""
         <div class="main-header-wrap">
@@ -229,15 +232,19 @@ def render_top_header_and_kpis() -> None:
             "Balanced Growth & Downside Control",
             "",
         ),
-        (
-            "Investment Universe",
-            ", ".join(TICKERS),
-            "DHG 58.7% | BMP 23.2% | GMD 18.1%",
-            "sage",
-        ),
     ]
 
-    cols = st.columns(5, gap="medium")
+    if include_universe:
+        kpis.append(
+            (
+                "Investment Universe",
+                ", ".join(TICKERS),
+                "DHG 58.7% | BMP 23.2% | GMD 18.1%",
+                "sage",
+            )
+        )
+
+    cols = st.columns(len(kpis), gap="medium")
     for col, (label, val, sub, variant) in zip(cols, kpis):
         with col:
             st.markdown(
