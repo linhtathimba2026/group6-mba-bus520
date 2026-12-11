@@ -12,6 +12,7 @@ import unicodedata
 import numpy as np
 import openpyxl
 import pandas as pd
+from scipy.optimize import minimize
 import streamlit as st
 
 try:
@@ -237,8 +238,8 @@ WORKBOOK_LINH_CANDIDATES: List[str] = [
 ]
 
 WORKBOOK_MARKOWITZ_CANDIDATES: List[str] = [
-    "DHG_BMP_GMD_Markowitz_PV (1).xlsx",
     "DHG_BMP_GMD_Markowitz_PV.xlsx",
+    "DHG_BMP_GMD_Markowitz_PV (1).xlsx",
 ]
 
 
@@ -1097,79 +1098,97 @@ def load_section04_data() -> Dict[str, Any]:
 
 
 def _compute_analytical_efficient_frontier(
-    mu_vec: np.ndarray, cov_mat_annual: np.ndarray, n_grid: int = 100
+    mu_vec: np.ndarray, cov_mat_annual: np.ndarray, n_points: int = 120
 ) -> pd.DataFrame:
-    """Compute long-only (w >= 0, sum(w) = 1) 3-asset Efficient Frontier curve."""
-    steps = np.linspace(0.0, 1.0, n_grid + 1)
-    candidates: List[np.ndarray] = []
-    for w0 in steps:
-        for w1 in steps:
-            if w0 + w1 <= 1.0 + 1e-9:
-                w2 = max(0.0, 1.0 - w0 - w1)
-                candidates.append(np.array([w0, w1, w2], dtype=float))
+    """Compute exact long-only (w >= 0, sum(w) = 1) Markowitz Efficient Frontier via QP."""
+    n_assets = len(mu_vec)
+    bounds = [(0.0, 1.0)] * n_assets
+    sum_constraint = {"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}
 
-    W = np.array(candidates, dtype=float)
-    rets = W @ mu_vec
-    vols = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", W, cov_mat_annual, W), 0.0))
+    # 1. Global Minimum Variance Portfolio (GMVP)
+    res_gmvp = minimize(
+        lambda w: float(w.T @ cov_mat_annual @ w),
+        x0=np.full(n_assets, 1.0 / n_assets, dtype=float),
+        method="SLSQP",
+        bounds=bounds,
+        constraints=[sum_constraint],
+        options={"ftol": 1e-12, "maxiter": 500},
+    )
+    if res_gmvp.success:
+        w_gmvp = np.clip(res_gmvp.x, 0.0, 1.0)
+        w_gmvp /= float(np.sum(w_gmvp))
+    else:
+        w_gmvp = np.full(n_assets, 1.0 / n_assets, dtype=float)
 
-    min_vol_idx = int(np.argmin(vols))
-    gmvp_ret = float(rets[min_vol_idx])
-    max_ret = float(np.max(mu_vec))
+    gmvp_ret = float(np.dot(w_gmvp, mu_vec))
+    gmvp_vol = float(np.sqrt(max(float(w_gmvp.T @ cov_mat_annual @ w_gmvp), 0.0)))
+
     max_ret_idx = int(np.argmax(mu_vec))
+    max_ret = float(mu_vec[max_ret_idx])
 
     if max_ret <= gmvp_ret + 1e-9:
         return pd.DataFrame(
             [
                 {
                     "Expected_Return": gmvp_ret,
-                    "Volatility": float(vols[min_vol_idx]),
-                    "w_DHG": float(W[min_vol_idx, 0]),
-                    "w_BMP": float(W[min_vol_idx, 1]),
-                    "w_GMD": float(W[min_vol_idx, 2]),
+                    "Volatility": gmvp_vol,
+                    "w_DHG": float(w_gmvp[0]),
+                    "w_BMP": float(w_gmvp[1]),
+                    "w_GMD": float(w_gmvp[2]),
                 }
             ]
         )
 
-    bins = np.linspace(gmvp_ret, max_ret, 80)
+    # 2. Minimum-variance portfolios across target expected returns [gmvp_ret, max_ret]
+    target_returns = np.linspace(gmvp_ret, max_ret, n_points)
     ef_points: List[Dict[str, float]] = [
         {
             "Expected_Return": gmvp_ret,
-            "Volatility": float(vols[min_vol_idx]),
-            "w_DHG": float(W[min_vol_idx, 0]),
-            "w_BMP": float(W[min_vol_idx, 1]),
-            "w_GMD": float(W[min_vol_idx, 2]),
+            "Volatility": gmvp_vol,
+            "w_DHG": float(w_gmvp[0]),
+            "w_BMP": float(w_gmvp[1]),
+            "w_GMD": float(w_gmvp[2]),
         }
     ]
-    for i in range(len(bins) - 1):
-        low_r, high_r = bins[i], bins[i + 1]
-        mask = (rets >= low_r) & (rets <= high_r + 1e-12)
-        if np.any(mask):
-            sub_idx = np.where(mask)[0]
-            best = sub_idx[int(np.argmin(vols[sub_idx]))]
-            if float(vols[best]) >= ef_points[-1]["Volatility"] - 1e-6:
-                ef_points.append(
-                    {
-                        "Expected_Return": float(rets[best]),
-                        "Volatility": float(vols[best]),
-                        "w_DHG": float(W[best, 0]),
-                        "w_BMP": float(W[best, 1]),
-                        "w_GMD": float(W[best, 2]),
-                    }
-                )
 
-    max_w = np.zeros(3, dtype=float)
-    max_w[max_ret_idx] = 1.0
-    max_vol = float(np.sqrt(max(float(max_w.T @ cov_mat_annual @ max_w), 0.0)))
-    if abs(ef_points[-1]["Expected_Return"] - max_ret) > 1e-5:
-        ef_points.append(
-            {
-                "Expected_Return": max_ret,
-                "Volatility": max_vol,
-                "w_DHG": float(max_w[0]),
-                "w_BMP": float(max_w[1]),
-                "w_GMD": float(max_w[2]),
-            }
-        )
+    w_prev = w_gmvp.copy()
+    for target_r in target_returns[1:]:
+        if abs(target_r - max_ret) < 1e-10:
+            w_opt = np.zeros(n_assets, dtype=float)
+            w_opt[max_ret_idx] = 1.0
+        else:
+            res = minimize(
+                lambda w: float(w.T @ cov_mat_annual @ w),
+                x0=w_prev,
+                method="SLSQP",
+                bounds=bounds,
+                constraints=[
+                    sum_constraint,
+                    {
+                        "type": "eq",
+                        "fun": lambda w, tr=float(target_r): float(np.dot(w, mu_vec) - tr),
+                    },
+                ],
+                options={"ftol": 1e-12, "maxiter": 500},
+            )
+            if not res.success:
+                continue
+            w_opt = np.clip(res.x, 0.0, 1.0)
+            w_opt /= float(np.sum(w_opt))
+            w_prev = w_opt
+
+        opt_ret = float(np.dot(w_opt, mu_vec))
+        opt_vol = float(np.sqrt(max(float(w_opt.T @ cov_mat_annual @ w_opt), 0.0)))
+        if opt_vol >= ef_points[-1]["Volatility"] - 1e-7:
+            ef_points.append(
+                {
+                    "Expected_Return": opt_ret,
+                    "Volatility": opt_vol,
+                    "w_DHG": float(w_opt[0]),
+                    "w_BMP": float(w_opt[1]),
+                    "w_GMD": float(w_opt[2]),
+                }
+            )
 
     return pd.DataFrame(ef_points).drop_duplicates().reset_index(drop=True)
 
@@ -1187,7 +1206,6 @@ def _parse_markowitz_price_history(ws: Any, unit_multiplier: float) -> pd.DataFr
         if p_dhg is None and p_bmp is None and p_gmd is None:
             continue
 
-        # Column G holds clean Excel datetime objects; Column A has mixed DD/MM/YYYY strings
         dt_val = pd.NaT
         if raw_g_date is not None:
             dt_val = pd.to_datetime(raw_g_date, errors="coerce")
@@ -1237,7 +1255,6 @@ def load_markowitz_frontier() -> Dict[str, Any]:
     )
     ws = wb[sheet_name]
 
-    # Row 1: ['Price (VND)', 1000] -> quoted prices in B:D are in thousand VND/share
     raw_unit = ws["B1"].value
     unit_multiplier = (
         float(raw_unit)
