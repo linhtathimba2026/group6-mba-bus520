@@ -354,7 +354,7 @@ def _detect_ticker_in_text(
             return t
     s_low = s.lower()
     for t, cname in company_names.items():
-        if cname.lower() in s_low or s_low in cname.lower() and len(s_low) >= 6:
+        if cname.lower() in s_low or (s_low in cname.lower() and len(s_low) >= 6):
             return t
     return None
 
@@ -370,7 +370,6 @@ def _parse_industry_sheet(
         for r in range(1, max_r + 1)
     ]
 
-    # Locate all rows containing reporting period headers
     header_blocks_by_row: Dict[int, List[Dict[str, Any]]] = {}
     for r_idx, row in enumerate(grid):
         period_cols: List[Tuple[int, str]] = []
@@ -405,7 +404,6 @@ def _parse_industry_sheet(
                 )
             header_blocks_by_row[r_idx] = blocks
 
-    # Store extracted values: {(ticker, label): {period: float}}
     extracted: Dict[Tuple[str, str], Dict[str, float]] = {
         (t, item["label"]): {p: np.nan for p in INDUSTRY_REPORTING_PERIODS}
         for t in tickers
@@ -414,7 +412,6 @@ def _parse_industry_sheet(
 
     sorted_header_rows = sorted(header_blocks_by_row.keys())
     if sorted_header_rows:
-        # Check if any header row has multiple horizontal company blocks (wide side-by-side)
         wide_rows = [
             r for r in sorted_header_rows if len(header_blocks_by_row[r]) >= 2
         ]
@@ -446,7 +443,6 @@ def _parse_industry_sheet(
                     t = block_tickers[b_idx]
                     if t not in tickers:
                         continue
-                    # Look for metric label in columns immediately left of this block or Col A/B
                     label_candidates = list(
                         range(max(0, blk["min_col"] - 2), blk["min_col"])
                     ) + [0, 1]
@@ -463,7 +459,6 @@ def _parse_industry_sheet(
                         if pd.notna(num):
                             extracted[(t, cat_item["label"])][p] = float(num)
         else:
-            # Vertical layout: either 1 header row with company sections/column, or 3 stacked headers
             active_cols: Dict[str, int] = header_blocks_by_row[sorted_header_rows[0]][0][
                 "cols"
             ]
@@ -476,7 +471,6 @@ def _parse_industry_sheet(
                     blk = header_blocks_by_row[r_idx][0]
                     active_cols = blk["cols"]
                     first_period_col = min(active_cols.values())
-                    # Check rows directly above this header for a company banner
                     for back_r in range(max(0, r_idx - 2), r_idx + 1):
                         for c_idx in range(0, min(max_c, first_period_col + 2)):
                             det = _detect_ticker_in_text(
@@ -510,12 +504,10 @@ def _parse_industry_sheet(
                 )
 
                 if row_metric is not None and not has_numeric:
-                    # Metric group header row followed by 3 ticker sub-rows
                     pending_metric = row_metric
                     continue
 
                 if row_ticker is not None and not has_numeric and row_metric is None:
-                    # Company section banner row
                     current_ticker = row_ticker
                     pending_metric = None
                     continue
@@ -597,19 +589,12 @@ def load_industry_comparison() -> Dict[str, Any]:
 
 @st.cache_data(show_spinner=False)
 def load_44b_ratios_and_periods() -> Dict[str, Any]:
-    """Load 4.4B CHÂU ĐÃ LÀM LẠI.xlsx (sheet '4.4B') and compute exact workbook ratios.
-
-    Separates:
-    - Simulation period (29 price dates -> 28 daily return observations)
-    - Pre-investment period (1,241 price dates -> 1,240 daily return observations)
-    Reads weights, risk-free rate (5.5%), and trading days/year (252) directly from cells.
-    """
+    """Load 4.4B CHÂU ĐÃ LÀM LẠI.xlsx (sheet '4.4B') and compute exact workbook ratios."""
     path = _resolve_workbook(WORKBOOK_44B_CANDIDATES)
     wb = openpyxl.load_workbook(path, data_only=True, read_only=False)
     sheet_name = "4.4B" if "4.4B" in wb.sheetnames else wb.sheetnames[0]
     ws = wb[sheet_name]
 
-    # Read INPUT block (rows 16-22 in 4.4B) dynamically by label
     input_map: Dict[str, float] = {}
     for r in range(15, 25):
         lbl = ws.cell(r, 1).value
@@ -631,7 +616,6 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
     rf_annual = input_map.get("risk-free rate rf (annual)", 0.055)
     trading_days = int(round(input_map.get("trading days per year (n)", 252)))
 
-    # Locate SIMULATION PERIOD and PRE-INVESTMENT PERIOD header rows dynamically
     sim_banner_row = _find_row_containing(ws, "SIMULATION PERIOD", col_idx=1, max_scan=40)
     sim_header_row = sim_banner_row + 1
     pre_banner_row = _find_row_containing(
@@ -665,7 +649,6 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
                 }
             )
         df_blk = pd.DataFrame(records).sort_values("Date").reset_index(drop=True)
-        # Recompute returns using exact Excel formulas: Bt/Bt-1 - 1 and weighted sum
         df_blk["r_VNIndex"] = df_blk["VN-Index"].pct_change()
         for t in TICKERS:
             df_blk[f"r_{t}"] = df_blk[t].pct_change()
@@ -678,7 +661,6 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
     df_sim = _extract_block(sim_header_row + 1, pre_banner_row - 1)
     df_pre = _extract_block(pre_header_row + 1, ws.max_row)
 
-    # Read cached workbook summary cells (H5:I21) for validation cross-check
     xl_cached = {
         "sim_obs": ws["H5"].value,
         "pre_obs": ws["H6"].value,
@@ -703,7 +685,6 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
     }
     wb.close()
 
-    # Recompute all ratios from scratch using the exact workbook formulas
     sim_valid = df_sim.dropna(subset=["r_Portfolio", "r_VNIndex"]).copy()
     pre_valid = df_pre.dropna(subset=["r_Portfolio", "r_VNIndex"]).copy()
 
@@ -725,12 +706,10 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
     ann_vol_p = daily_vol_p * np.sqrt(trading_days)
     ann_vol_m = daily_vol_m * np.sqrt(trading_days)
 
-    # Simulation portfolio beta: SLOPE(daily Rp, daily Rm)
     cov_sim = float(np.cov(rp_sim, rm_sim, ddof=1)[0, 1])
     var_m_sim = float(np.var(rm_sim, ddof=1))
     beta_p = cov_sim / var_m_sim if var_m_sim > 0 else np.nan
 
-    # Pre-investment portfolio beta: SUM(wi * SLOPE(Ri,pre, Rm,pre))
     rm_pre = pre_valid["r_VNIndex"].to_numpy(dtype=float)
     var_m_pre = float(np.var(rm_pre, ddof=1))
     asset_betas_pre: Dict[str, float] = {}
@@ -740,11 +719,9 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
         asset_betas_pre[t] = cov_i / var_m_pre if var_m_pre > 0 else np.nan
     beta_p_pre = float(sum(weights[t] * asset_betas_pre[t] for t in TICKERS))
 
-    # Tracking error: STDEV.S(daily Rp - daily Rm) * SQRT(n)
     daily_te = float(np.std(active_sim, ddof=1))
     ann_te = daily_te * np.sqrt(trading_days)
 
-    # Four Ratios (exact workbook formulas)
     sharpe_p = (ann_rp - rf_annual) / ann_vol_p if ann_vol_p > 0 else np.nan
     sharpe_m = (ann_rm - rf_annual) / ann_vol_m if ann_vol_m > 0 else np.nan
 
@@ -798,7 +775,7 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
 
 @st.cache_data(show_spinner=False)
 def load_five_year_history() -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Load 5-year pre-investment daily prices & returns for Sections 01 & 03."""
+    """Load 5-year pre-investment daily prices & returns for Sections 01 & 04."""
     bundle = load_44b_ratios_and_periods()
     df_pre = bundle["df_pre"].copy()
     for t in TICKERS:
@@ -876,7 +853,6 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     path = _resolve_workbook(WORKBOOK_LINH_CANDIDATES)
     wb = openpyxl.load_workbook(path, data_only=True, read_only=False)
 
-    # 1. Sheet '4.2-4.3': Daily prices, returns, stop-loss status (Cols A:M)
     ws_42 = wb["4.2-4.3"]
     daily_records: List[Dict[str, Any]] = []
     for r in range(2, ws_42.max_row + 1):
@@ -905,14 +881,12 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
         )
     df_stop = pd.DataFrame(daily_records).sort_values("DATE").reset_index(drop=True)
 
-    # Read approved weights from rows 33-35 (A35:C35)
     weights = {
         "DHG": float(ws_42["A35"].value or APPROVED_WEIGHTS["DHG"]),
         "BMP": float(ws_42["B35"].value or APPROVED_WEIGHTS["BMP"]),
         "GMD": float(ws_42["C35"].value or APPROVED_WEIGHTS["GMD"]),
     }
 
-    # Read lot execution table (O1:U6)
     exec_records: List[Dict[str, Any]] = []
     for r in range(2, 7):
         stk = ws_42.cell(r, 15).value
@@ -947,7 +921,6 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
         else (init_capital - invested_init)
     )
 
-    # Read Stop-Loss Calibration & Risk Budgeting table (dynamically located around row 47-51)
     calib_title_row = _find_row_containing(
         ws_42, "STOP-LOSS CALIBRATION", col_idx=1, max_scan=60
     )
@@ -974,7 +947,6 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     df_calib = pd.DataFrame(calib_records)
     calib_by_ticker = df_calib.set_index("Stock").to_dict(orient="index")
 
-    # Apply workbook stop-loss thresholds and compute daily portfolio values & drift
     for t in TICKERS:
         entry_px = float(df_stop.loc[0, t])
         sl_mag = float(calib_by_ticker[t]["Final Stop-Loss"])
@@ -1013,7 +985,6 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
             df_stop[f"{t}_val_VND"] / df_stop["Equity_Value_VND"]
         )
 
-    # 2. Sheet '4.4 Benchmark': Portfolio vs VN-Index performance
     ws_bm = wb["4.4 Benchmark"]
     bm_records: List[Dict[str, Any]] = []
     for r in range(2, ws_bm.max_row + 1):
@@ -1042,7 +1013,6 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     df_bench["VNIndex_Cum_Return"] = (df_bench["VNIndex_100"] - 100.0) / 100.0
     df_bench["Portfolio_Cum_Return"] = (df_bench["Portfolio_100"] - 100.0) / 100.0
 
-    # 3. Sheet 'Sheet1': 1-Year Pre-Investment Calibration Data (N = 246 return obs)
     ws_s1 = wb["Sheet1"]
     s1_records: List[Dict[str, Any]] = []
     for r in range(2, ws_s1.max_row + 1):
@@ -1061,7 +1031,6 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
         )
     df_sheet1 = pd.DataFrame(s1_records).sort_values("Date").reset_index(drop=True)
 
-    # 4. Sheet 'Scenerio Analysis': Bear, Base, and Bull 5-year projections (2026-2031)
     ws_sc = wb["Scenerio Analysis"]
     scen_rows: List[Dict[str, Any]] = []
     for r in range(2, 7):
@@ -1092,7 +1061,6 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
             "Bull Case": float(row["Bull Case"]),
         }
 
-    # Exact Excel formula: SUMPRODUCT($B$2:$B$4, CAGR_scenario)
     portfolio_cagrs = {
         scen: float(sum(weights[t] * cagr_map[t][scen] for t in TICKERS))
         for scen in ["Bear Case", "Base Case", "Bull Case"]
@@ -1129,7 +1097,7 @@ def load_section04_data() -> Dict[str, Any]:
 
 
 def _compute_analytical_efficient_frontier(
-    mu_vec: np.ndarray, cov_mat: np.ndarray, n_grid: int = 80
+    mu_vec: np.ndarray, cov_mat_annual: np.ndarray, n_grid: int = 100
 ) -> pd.DataFrame:
     """Compute long-only (w >= 0, sum(w) = 1) 3-asset Efficient Frontier curve."""
     steps = np.linspace(0.0, 1.0, n_grid + 1)
@@ -1142,20 +1110,35 @@ def _compute_analytical_efficient_frontier(
 
     W = np.array(candidates, dtype=float)
     rets = W @ mu_vec
-    vols = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", W, cov_mat, W), 0.0))
+    vols = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", W, cov_mat_annual, W), 0.0))
 
     min_vol_idx = int(np.argmin(vols))
     gmvp_ret = float(rets[min_vol_idx])
     max_ret = float(np.max(mu_vec))
+    max_ret_idx = int(np.argmax(mu_vec))
 
     if max_ret <= gmvp_ret + 1e-9:
         return pd.DataFrame(
-            [{"Expected_Return": gmvp_ret, "Volatility": float(vols[min_vol_idx])}]
+            [
+                {
+                    "Expected_Return": gmvp_ret,
+                    "Volatility": float(vols[min_vol_idx]),
+                    "w_DHG": float(W[min_vol_idx, 0]),
+                    "w_BMP": float(W[min_vol_idx, 1]),
+                    "w_GMD": float(W[min_vol_idx, 2]),
+                }
+            ]
         )
 
-    bins = np.linspace(gmvp_ret, max_ret, 65)
+    bins = np.linspace(gmvp_ret, max_ret, 80)
     ef_points: List[Dict[str, float]] = [
-        {"Expected_Return": gmvp_ret, "Volatility": float(vols[min_vol_idx])}
+        {
+            "Expected_Return": gmvp_ret,
+            "Volatility": float(vols[min_vol_idx]),
+            "w_DHG": float(W[min_vol_idx, 0]),
+            "w_BMP": float(W[min_vol_idx, 1]),
+            "w_GMD": float(W[min_vol_idx, 2]),
+        }
     ]
     for i in range(len(bins) - 1):
         low_r, high_r = bins[i], bins[i + 1]
@@ -1168,17 +1151,85 @@ def _compute_analytical_efficient_frontier(
                     {
                         "Expected_Return": float(rets[best]),
                         "Volatility": float(vols[best]),
+                        "w_DHG": float(W[best, 0]),
+                        "w_BMP": float(W[best, 1]),
+                        "w_GMD": float(W[best, 2]),
                     }
                 )
+
+    max_w = np.zeros(3, dtype=float)
+    max_w[max_ret_idx] = 1.0
+    max_vol = float(np.sqrt(max(float(max_w.T @ cov_mat_annual @ max_w), 0.0)))
+    if abs(ef_points[-1]["Expected_Return"] - max_ret) > 1e-5:
+        ef_points.append(
+            {
+                "Expected_Return": max_ret,
+                "Volatility": max_vol,
+                "w_DHG": float(max_w[0]),
+                "w_BMP": float(max_w[1]),
+                "w_GMD": float(max_w[2]),
+            }
+        )
 
     return pd.DataFrame(ef_points).drop_duplicates().reset_index(drop=True)
 
 
+def _parse_markowitz_price_history(ws: Any, unit_multiplier: float) -> pd.DataFrame:
+    """Parse chronological historical daily prices (VND/share) from 'Efficient Frontier'."""
+    records: List[Dict[str, Any]] = []
+    for r in range(3, ws.max_row + 1):
+        raw_g_date = ws.cell(r, 7).value
+        raw_a_date = ws.cell(r, 1).value
+        p_dhg = ws.cell(r, 2).value
+        p_bmp = ws.cell(r, 3).value
+        p_gmd = ws.cell(r, 4).value
+
+        if p_dhg is None and p_bmp is None and p_gmd is None:
+            continue
+
+        # Column G holds clean Excel datetime objects; Column A has mixed DD/MM/YYYY strings
+        dt_val = pd.NaT
+        if raw_g_date is not None:
+            dt_val = pd.to_datetime(raw_g_date, errors="coerce")
+        if pd.isna(dt_val) and raw_a_date is not None:
+            if isinstance(raw_a_date, str):
+                dt_val = pd.to_datetime(raw_a_date.strip(), dayfirst=True, errors="coerce")
+            else:
+                dt_val = pd.to_datetime(raw_a_date, errors="coerce")
+
+        if pd.isna(dt_val):
+            continue
+
+        dhg_num = pd.to_numeric(p_dhg, errors="coerce")
+        bmp_num = pd.to_numeric(p_bmp, errors="coerce")
+        gmd_num = pd.to_numeric(p_gmd, errors="coerce")
+
+        records.append(
+            {
+                "Date": pd.Timestamp(dt_val).normalize(),
+                "DHG": float(dhg_num) * unit_multiplier if pd.notna(dhg_num) else np.nan,
+                "BMP": float(bmp_num) * unit_multiplier if pd.notna(bmp_num) else np.nan,
+                "GMD": float(gmd_num) * unit_multiplier if pd.notna(gmd_num) else np.nan,
+            }
+        )
+
+    if not records:
+        return pd.DataFrame(columns=["Date", "DHG", "BMP", "GMD"])
+
+    df_prices = pd.DataFrame(records)
+    df_prices = (
+        df_prices.sort_values("Date", ascending=True)
+        .drop_duplicates(subset=["Date"], keep="first")
+        .reset_index(drop=True)
+    )
+    return df_prices
+
+
 @st.cache_data(show_spinner=False)
 def load_markowitz_frontier() -> Dict[str, Any]:
-    """Load Monte Carlo efficient frontier portfolios and covariance inputs."""
+    """Load Monte Carlo efficient frontier portfolios, annualized covariance, and prices."""
     path = _resolve_workbook(WORKBOOK_MARKOWITZ_CANDIDATES)
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=False)
     sheet_name = (
         "Efficient Frontier"
         if "Efficient Frontier" in wb.sheetnames
@@ -1186,10 +1237,21 @@ def load_markowitz_frontier() -> Dict[str, Any]:
     )
     ws = wb[sheet_name]
 
+    # Row 1: ['Price (VND)', 1000] -> quoted prices in B:D are in thousand VND/share
+    raw_unit = ws["B1"].value
+    unit_multiplier = (
+        float(raw_unit)
+        if isinstance(raw_unit, (int, float)) and float(raw_unit) > 0
+        else 1000.0
+    )
+
+    # Row 3: Annualized expected returns (M3:O3)
     mu_vec = np.array(
         [ws["M3"].value, ws["N3"].value, ws["O3"].value], dtype=float
     )
-    cov_mat = np.array(
+
+    # Rows 7-9: Daily covariance matrix (M7:O9), annualized via * TRADING_DAYS_PER_YEAR (252)
+    cov_daily = np.array(
         [
             [ws["M7"].value, ws["N7"].value, ws["O7"].value],
             [ws["M8"].value, ws["N8"].value, ws["O8"].value],
@@ -1197,10 +1259,26 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         ],
         dtype=float,
     )
+    cov_mat = cov_daily * float(TRADING_DAYS_PER_YEAR)
 
-    initial_capital_bn = INITIAL_CAPITAL_VND / 1e9
-    horizon_years = HORIZON_YEARS
-    discount_rate = TARGET_ANNUAL_RETURN
+    raw_cap = ws["W3"].value
+    raw_hor = ws["W4"].value
+    raw_disc = ws["W5"].value
+    initial_capital_bn = (
+        float(raw_cap)
+        if isinstance(raw_cap, (int, float))
+        else (INITIAL_CAPITAL_VND / 1e9)
+    )
+    horizon_years = (
+        int(round(float(raw_hor)))
+        if isinstance(raw_hor, (int, float))
+        else HORIZON_YEARS
+    )
+    discount_rate = (
+        float(raw_disc)
+        if isinstance(raw_disc, (int, float))
+        else TARGET_ANNUAL_RETURN
+    )
 
     sim_records: List[Dict[str, float]] = []
     for row in ws.iter_rows(
@@ -1220,21 +1298,13 @@ def load_markowitz_frontier() -> Dict[str, Any]:
             if isinstance(row[4], (int, float))
             else float(np.dot(w_arr, mu_vec))
         )
-        variance = (
-            float(row[5])
-            if isinstance(row[5], (int, float))
-            else float(w_arr.T @ cov_mat @ w_arr)
-        )
         volatility = (
             float(row[6])
             if isinstance(row[6], (int, float))
-            else float(np.sqrt(max(variance, 0.0)))
+            else float(np.sqrt(max(float(w_arr.T @ cov_mat @ w_arr), 0.0)))
         )
-        fv_bn = (
-            float(row[9])
-            if isinstance(row[9], (int, float))
-            else float(initial_capital_bn * ((1.0 + exp_ret) ** horizon_years))
-        )
+        variance = float(volatility ** 2)
+        fv_bn = float(initial_capital_bn * ((1.0 + exp_ret) ** horizon_years))
         pv_bn = (
             float(row[8])
             if isinstance(row[8], (int, float))
@@ -1257,24 +1327,44 @@ def load_markowitz_frontier() -> Dict[str, Any]:
             }
         )
 
+    df_prices = _parse_markowitz_price_history(ws, unit_multiplier=unit_multiplier)
     wb.close()
 
     df_sim = pd.DataFrame(sim_records)
     df_ef = _compute_analytical_efficient_frontier(mu_vec, cov_mat)
 
+    price_meta: Dict[str, Any] = {
+        "source_file": path.name,
+        "sheet_name": sheet_name,
+        "price_type": "Unadjusted Closing Price (VND/share)",
+        "unit_multiplier": unit_multiplier,
+        "start_date": df_prices["Date"].min() if not df_prices.empty else pd.NaT,
+        "end_date": df_prices["Date"].max() if not df_prices.empty else pd.NaT,
+        "trading_days": int(len(df_prices)),
+    }
+
     return {
         "source_file": path.name,
         "sheet_name": sheet_name,
         "mu_vec": mu_vec,
+        "cov_daily": cov_daily,
         "cov_mat": cov_mat,
         "asset_returns": {t: float(mu_vec[i]) for i, t in enumerate(TICKERS)},
         "df_sim": df_sim,
         "df_ef": df_ef,
+        "df_prices": df_prices,
+        "price_meta": price_meta,
         "orig_weights": dict(APPROVED_WEIGHTS),
         "initial_capital_bn": initial_capital_bn,
         "horizon_years": horizon_years,
         "discount_rate": discount_rate,
     }
+
+
+def load_markowitz_historical_prices() -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Return historical daily closing prices (VND/share) and metadata from Markowitz workbook."""
+    bundle = load_markowitz_frontier()
+    return bundle["df_prices"].copy(), dict(bundle["price_meta"])
 
 
 def compute_portfolio_markowitz_pv(
@@ -1285,7 +1375,7 @@ def compute_portfolio_markowitz_pv(
     horizon_years: int = HORIZON_YEARS,
     discount_rate: float = TARGET_ANNUAL_RETURN,
 ) -> Dict[str, float]:
-    """Compute Markowitz return, variance, volatility, Year-5 FV, and PV (in VND bn)."""
+    """Compute Markowitz annualized return, variance, volatility, Year-5 FV, and PV (VND bn)."""
     w = np.array([float(weights[t]) for t in TICKERS], dtype=float)
     exp_ret = float(np.dot(w, mu_vec))
     variance = float(w.T @ cov_mat @ w)
