@@ -1,11 +1,11 @@
-"""Section 01 – Client Profile & Approved Investment Mandate.
+"""Section 01 – Client Profile & Investment Mandate.
 
-Introduces the investor profile, key investment objectives, portfolio constraints,
-and the standardized approved investment mandate (VND 5.000 billion across DHG, BMP, GMD).
+Introduces the individual client, investment background and purpose, core objectives,
+investment constraints and preferences, and guiding investment philosophy.
 """
 
 import html
-from typing import Dict, List
+from typing import Dict, List, Tuple
 import streamlit as st
 
 try:
@@ -14,184 +14,234 @@ except ImportError:
     _pc = None  # type: ignore[assignment]
 
 from data_loader import (
-    APPROVED_WEIGHTS,
     HORIZON_YEARS,
     INITIAL_CAPITAL_VND,
     TARGET_ANNUAL_RETURN,
-    TICKERS,
 )
 
-STOCK_DETAILS: Dict[str, Dict[str, str]] = {
-    "DHG": {
-        "company": "DHG Pharmaceutical",
-        "industry": "Healthcare & Pharmaceuticals",
-        "color": "#1B4F72",
-    },
-    "BMP": {
-        "company": "Binh Minh Plastics",
-        "industry": "Construction Materials",
-        "color": "#0D9488",
-    },
-    "GMD": {
-        "company": "Gemadept Corp.",
-        "industry": "Logistics",
-        "color": "#D97706",
-    },
-}
+# Brand Color Palette
+COLOR_TERRACOTTA = "#E17B5E"  # Primary brand color & key highlights
+COLOR_NAVY = "#3C415B"        # Main headings & supporting text
+COLOR_LIGHT_PINK = "#F4D9CD"  # Secondary backgrounds & subtle highlights
+COLOR_SAGE_GREEN = "#81AFA0"  # Positive indicators & supporting accents
+COLOR_WHITE = "#FFFFFF"       # Main content background & KPI cards
 
 
 def _inject_client_profile_styles() -> None:
-    """Apply clean institutional styling consistent across the dashboard."""
+    """Apply clean, editorial financial advisory styling in the brand palette."""
     st.markdown(
-        """
+        f"""
         <style>
-        .sec01-header {
-            background: linear-gradient(90deg, #0F2942 0%, #1B4F72 100%);
-            color: #FFFFFF;
-            padding: 18px 22px;
+        .advisory-top-title {{
+            background: {COLOR_WHITE};
+            border-left: 5px solid {COLOR_TERRACOTTA};
+            border-bottom: 1px solid {COLOR_LIGHT_PINK};
+            padding: 10px 16px;
+            border-radius: 8px;
+            margin-bottom: 12px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+        }}
+        .advisory-top-title-text {{
+            font-size: 16.5px;
+            font-weight: 800;
+            color: {COLOR_NAVY};
+            letter-spacing: 0.2px;
+            margin: 0;
+        }}
+        .advisory-top-badge {{
+            background: {COLOR_LIGHT_PINK};
+            color: {COLOR_NAVY};
+            font-size: 11px;
+            font-weight: 700;
+            padding: 3px 10px;
+            border-radius: 999px;
+            letter-spacing: 0.3px;
+        }}
+        .sec01-banner {{
+            background: linear-gradient(95deg, {COLOR_TERRACOTTA} 0%, #D4694B 68%, {COLOR_NAVY} 100%);
+            color: {COLOR_WHITE};
+            padding: 16px 22px;
             border-radius: 10px;
             margin-bottom: 16px;
             display: flex;
             flex-wrap: wrap;
             justify-content: space-between;
             align-items: center;
-            gap: 10px;
-            box-shadow: 0 2px 6px rgba(15, 41, 66, 0.14);
-        }
-        .sec01-title {
-            font-size: 20px;
+            gap: 12px;
+            box-shadow: 0 2px 8px rgba(60, 65, 91, 0.10);
+        }}
+        .sec01-banner-title {{
+            font-size: 19px;
             font-weight: 800;
             letter-spacing: 0.35px;
+            color: {COLOR_WHITE};
             margin: 0;
-            color: #FFFFFF;
-        }
-        .sec01-sub {
-            font-size: 13px;
-            color: #DBEAFE;
-            margin: 4px 0 0 0;
-        }
-        .sec01-pills {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 7px;
-        }
-        .sec01-pill {
-            background: rgba(255, 255, 255, 0.14);
-            border: 1px solid rgba(255, 255, 255, 0.28);
-            color: #F8FAFC;
-            padding: 4px 11px;
+        }}
+        .sec01-banner-sub {{
+            font-size: 12.5px;
+            color: #FFF7F4;
+            margin-top: 3px;
+        }}
+        .sec01-banner-tag {{
+            background: rgba(255, 255, 255, 0.18);
+            border: 1px solid rgba(255, 255, 255, 0.35);
+            color: {COLOR_WHITE};
+            padding: 4px 12px;
             border-radius: 999px;
             font-size: 11.5px;
-            font-weight: 600;
-            white-space: nowrap;
-        }
-        .sec01-section-label {
-            font-size: 13px;
             font-weight: 700;
-            color: #1E293B;
+            white-space: nowrap;
+        }}
+        .sec01-heading {{
+            font-size: 13px;
+            font-weight: 800;
+            color: {COLOR_NAVY};
             text-transform: uppercase;
-            letter-spacing: 0.45px;
-            margin: 8px 0 10px 0;
-        }
-        .profile-card {
-            background: #FFFFFF;
-            border: 1px solid #E2E8F0;
+            letter-spacing: 0.5px;
+            padding-left: 10px;
+            border-left: 3.5px solid {COLOR_TERRACOTTA};
+            margin: 6px 0 10px 0;
+        }}
+        .client-kpi-card {{
+            background: {COLOR_WHITE};
+            border: 1px solid #ECE6E3;
             border-radius: 10px;
             padding: 13px 15px;
             height: 100%;
-            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
-        }
-        .profile-card-label {
+            box-shadow: 0 1px 4px rgba(60, 65, 91, 0.05);
+        }}
+        .client-kpi-label {{
             font-size: 11px;
             font-weight: 700;
-            color: #64748B;
+            color: {COLOR_NAVY};
+            opacity: 0.78;
             text-transform: uppercase;
             letter-spacing: 0.4px;
-            margin-bottom: 5px;
-        }
-        .profile-card-value {
-            font-size: 16.5px;
+            margin-bottom: 4px;
+        }}
+        .client-kpi-value {{
+            font-size: 17px;
             font-weight: 800;
-            color: #0F172A;
+            color: {COLOR_NAVY};
             line-height: 1.25;
-        }
-        .profile-card-note {
+            margin-bottom: 5px;
+        }}
+        .client-kpi-desc {{
             font-size: 12px;
-            color: #475569;
-            margin-top: 4px;
-        }
-        .mandate-box {
-            background: #FFFFFF;
-            border: 1px solid #E2E8F0;
+            color: #5A607A;
+            line-height: 1.4;
+        }}
+        .advisory-panel {{
+            background: {COLOR_WHITE};
+            border: 1px solid #ECE6E3;
             border-radius: 10px;
-            padding: 15px 18px;
+            padding: 16px 18px;
             height: 100%;
-            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
-        }
-        .obj-item {
+            box-shadow: 0 1px 4px rgba(60, 65, 91, 0.05);
+        }}
+        .bg-highlight-strip {{
+            background: #FDF6F3;
+            border-left: 4px solid {COLOR_TERRACOTTA};
+            border-radius: 6px;
+            padding: 11px 14px;
+            margin-top: 10px;
+            font-size: 13px;
+            color: {COLOR_NAVY};
+            line-height: 1.55;
+        }}
+        .obj-card-row {{
             display: flex;
             align-items: flex-start;
-            gap: 10px;
-            padding: 8px 0;
-            border-bottom: 1px solid #F1F5F9;
-            font-size: 13.5px;
-            color: #1E293B;
-        }
-        .obj-item:last-child {
+            gap: 11px;
+            padding: 9px 0;
+            border-bottom: 1px solid #F3ECE9;
+        }}
+        .obj-card-row:last-child {{
             border-bottom: none;
             padding-bottom: 0;
-        }
-        .obj-num {
-            background: #1B4F72;
-            color: #FFFFFF;
+        }}
+        .obj-badge {{
+            background: {COLOR_TERRACOTTA};
+            color: {COLOR_WHITE};
             font-size: 11.5px;
-            font-weight: 700;
-            min-width: 22px;
-            height: 22px;
+            font-weight: 800;
+            min-width: 24px;
+            height: 24px;
             border-radius: 50%;
             display: inline-flex;
             align-items: center;
             justify-content: center;
             margin-top: 1px;
-        }
-        .constraint-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: 8px 0;
-            border-bottom: 1px solid #F1F5F9;
+            flex-shrink: 0;
+        }}
+        .obj-title {{
             font-size: 13.5px;
-            gap: 12px;
-        }
-        .constraint-row:last-child {
-            border-bottom: none;
-            padding-bottom: 0;
-        }
-        .sec01-table {
+            font-weight: 700;
+            color: {COLOR_NAVY};
+            margin-bottom: 2px;
+        }}
+        .obj-desc {{
+            font-size: 12.5px;
+            color: #5A607A;
+            line-height: 1.45;
+        }}
+        .constraints-table {{
             width: 100%;
             border-collapse: collapse;
-            font-size: 13.5px;
-            background: #FFFFFF;
-            border: 1px solid #E2E8F0;
+            font-size: 13px;
+            background: {COLOR_WHITE};
+            border: 1px solid #ECE6E3;
             border-radius: 8px;
             overflow: hidden;
-        }
-        .sec01-table th {
-            background: #F8FAFC;
-            color: #1E293B;
+        }}
+        .constraints-table th {{
+            background: {COLOR_NAVY};
+            color: {COLOR_WHITE};
             font-weight: 700;
             text-align: left;
-            padding: 10px 14px;
-            border-bottom: 1px solid #CBD5E1;
-        }
-        .sec01-table td {
-            padding: 10px 14px;
-            border-bottom: 1px solid #F1F5F9;
-            color: #0F172A;
-        }
-        .sec01-table tr:last-child td {
+            padding: 9px 14px;
+            font-size: 12px;
+            letter-spacing: 0.3px;
+        }}
+        .constraints-table td {{
+            padding: 9px 14px;
+            border-bottom: 1px solid #F3ECE9;
+            color: {COLOR_NAVY};
+        }}
+        .constraints-table tr:nth-child(even) td {{
+            background: #FCF9F8;
+        }}
+        .constraints-table tr:last-child td {{
             border-bottom: none;
-        }
+        }}
+        .philosophy-box {{
+            background: linear-gradient(90deg, {COLOR_LIGHT_PINK} 0%, #FDF6F3 100%);
+            border: 1px solid #EBC6B6;
+            border-left: 5px solid {COLOR_TERRACOTTA};
+            border-radius: 10px;
+            padding: 16px 20px;
+            box-shadow: 0 1px 4px rgba(60, 65, 91, 0.04);
+        }}
+        .philosophy-label {{
+            font-size: 11px;
+            font-weight: 800;
+            color: {COLOR_TERRACOTTA};
+            text-transform: uppercase;
+            letter-spacing: 0.55px;
+            margin-bottom: 5px;
+        }}
+        .philosophy-quote {{
+            font-size: 14.5px;
+            font-weight: 600;
+            font-style: italic;
+            color: {COLOR_NAVY};
+            line-height: 1.55;
+            margin: 0;
+        }}
         </style>
         """,
         unsafe_allow_html=True,
@@ -207,8 +257,9 @@ def render_page() -> None:
     horizon_yrs = int(HORIZON_YEARS)
     target_ret_pct = float(TARGET_ANNUAL_RETURN) * 100.0
 
-    risk_tolerance = str(getattr(_pc, "RISK_TOLERANCE", "Moderate Risk"))
-    inv_objective = str(
+    client_age = int(getattr(_pc, "CLIENT_AGE", 55))
+    risk_profile = str(getattr(_pc, "RISK_TOLERANCE", "Moderate Risk"))
+    inv_purpose = str(
         getattr(
             _pc,
             "INVESTMENT_OBJECTIVE",
@@ -217,244 +268,236 @@ def render_page() -> None:
     )
     inv_market = str(getattr(_pc, "INVESTMENT_MARKET", "Vietnam Equity Market"))
 
-    banner_html = (
-        '<div class="sec01-header">'
-        '<div>'
-        '<div class="sec01-title">SECTION 01 – CLIENT PROFILE</div>'
-        '<div class="sec01-sub">Investor Mandate, Strategic Objectives, Portfolio Constraints &amp; Approved Capital Allocation</div>'
-        '</div>'
-        '<div class="sec01-pills">'
-        f'<span class="sec01-pill">Profile: {html.escape(risk_tolerance)}</span>'
-        f'<span class="sec01-pill">Capital: VND {cap_bn:,.0f} Billion</span>'
-        f'<span class="sec01-pill">Horizon: {horizon_yrs} Years</span>'
-        f'<span class="sec01-pill">Target Return: {target_ret_pct:.0f}% (Provisional)</span>'
-        '</div>'
-        '</div>'
-    )
-    st.markdown(banner_html, unsafe_allow_html=True)
+    # Render overall assignment title if page is opened directly outside app.py
+    if not st.session_state.get("_assignment_title_rendered", False):
+        st.markdown(
+            '<div class="advisory-top-title">'
+            '<div class="advisory-top-title-text">'
+            'Portfolio Construction, Optimization &amp; Performance Evaluation For An Individual Client'
+            '</div>'
+            '<span class="advisory-top-badge">Group 6 Investment Advisory</span>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
 
-    # A. Investor Profile
+    # Section 01 Header Banner
     st.markdown(
-        '<div class="sec01-section-label">A. Investor Profile</div>',
+        '<div class="sec01-banner">'
+        '<div>'
+        '<div class="sec01-banner-title">SECTION 01 – CLIENT PROFILE</div>'
+        '<div class="sec01-banner-sub">Individual Client Assessment, Investment Mandate, Objectives &amp; Constraints</div>'
+        '</div>'
+        '<span class="sec01-banner-tag">Client Mandate Overview</span>'
+        '</div>',
         unsafe_allow_html=True,
     )
 
-    profile_items: List[Dict[str, str]] = [
+    # A. Investor Profile (6 KPI Cards)
+    st.markdown(
+        '<div class="sec01-heading">A. Investor Profile</div>',
+        unsafe_allow_html=True,
+    )
+
+    kpi_cards: List[Dict[str, str]] = [
         {
-            "label": "Investor Profile",
-            "value": risk_tolerance,
-            "note": "Balanced growth with controlled downside exposure",
-            "accent": "#1B4F72",
+            "label": "Investor Age",
+            "value": f"{client_age} Years Old",
+            "desc": "Pre-retirement life stage requiring disciplined wealth preservation and steady growth.",
+            "border": COLOR_TERRACOTTA,
+            "val_color": COLOR_NAVY,
+        },
+        {
+            "label": "Risk Profile",
+            "value": risk_profile,
+            "desc": "Balanced tolerance for market volatility in pursuit of medium-term returns.",
+            "border": COLOR_SAGE_GREEN,
+            "val_color": COLOR_NAVY,
         },
         {
             "label": "Initial Investment Capital",
-            "value": f"VND {cap_vnd:,.0f}",
-            "note": f"Equivalent to VND {cap_bn:,.3f} billion lump-sum mandate",
-            "accent": "#0D9488",
+            "value": f"VND {cap_bn:,.0f} Billion",
+            "desc": f"VND {cap_vnd:,.0f} dedicated investable capital for the client mandate.",
+            "border": COLOR_TERRACOTTA,
+            "val_color": COLOR_TERRACOTTA,
         },
         {
             "label": "Investment Horizon",
             "value": f"{horizon_yrs} Years",
-            "note": "Medium-to-long-term wealth accumulation window",
-            "accent": "#D97706",
+            "desc": "Five-year medium-to-long-term accumulation window ahead of retirement.",
+            "border": COLOR_NAVY,
+            "val_color": COLOR_NAVY,
         },
         {
-            "label": "Target Annualized Return",
+            "label": "Expected Annualized Return",
             "value": f"{target_ret_pct:.0f}% (Provisional)",
-            "note": "Reference benchmark & present-value discount hurdle",
-            "accent": "#0F766E",
-        },
-        {
-            "label": "Investment Objective",
-            "value": inv_objective,
-            "note": "Real purchasing-power growth toward retirement",
-            "accent": "#1B4F72",
+            "desc": "Provisional annual return target guiding retirement wealth accumulation.",
+            "border": COLOR_SAGE_GREEN,
+            "val_color": "#4E8272",
         },
         {
             "label": "Investment Market",
             "value": inv_market,
-            "note": "HOSE-listed large- and mid-cap industry leaders",
-            "accent": "#0D9488",
+            "desc": "Domestic listed equity market providing capital growth opportunities.",
+            "border": COLOR_TERRACOTTA,
+            "val_color": COLOR_NAVY,
         },
     ]
 
-    row1_cols = st.columns(3, gap="medium")
-    for col, item in zip(row1_cols, profile_items[:3]):
+    row1 = st.columns(3, gap="medium")
+    for col, card in zip(row1, kpi_cards[:3]):
         with col:
             st.markdown(
-                f'<div class="profile-card" style="border-top:3px solid {item["accent"]};">'
-                f'<div class="profile-card-label">{html.escape(item["label"])}</div>'
-                f'<div class="profile-card-value">{html.escape(item["value"])}</div>'
-                f'<div class="profile-card-note">{html.escape(item["note"])}</div>'
+                f'<div class="client-kpi-card" style="border-top: 3.5px solid {card["border"]};">'
+                f'<div class="client-kpi-label">{html.escape(card["label"])}</div>'
+                f'<div class="client-kpi-value" style="color:{card["val_color"]};">{html.escape(card["value"])}</div>'
+                f'<div class="client-kpi-desc">{html.escape(card["desc"])}</div>'
                 f'</div>',
                 unsafe_allow_html=True,
             )
 
     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
-    row2_cols = st.columns(3, gap="medium")
-    for col, item in zip(row2_cols, profile_items[3:]):
+    row2 = st.columns(3, gap="medium")
+    for col, card in zip(row2, kpi_cards[3:]):
         with col:
             st.markdown(
-                f'<div class="profile-card" style="border-top:3px solid {item["accent"]};">'
-                f'<div class="profile-card-label">{html.escape(item["label"])}</div>'
-                f'<div class="profile-card-value">{html.escape(item["value"])}</div>'
-                f'<div class="profile-card-note">{html.escape(item["note"])}</div>'
+                f'<div class="client-kpi-card" style="border-top: 3.5px solid {card["border"]};">'
+                f'<div class="client-kpi-label">{html.escape(card["label"])}</div>'
+                f'<div class="client-kpi-value" style="color:{card["val_color"]};">{html.escape(card["value"])}</div>'
+                f'<div class="client-kpi-desc">{html.escape(card["desc"])}</div>'
                 f'</div>',
                 unsafe_allow_html=True,
             )
 
     st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
 
-    # B. Investment Objectives & C. Investment Constraints
-    col_obj, col_con = st.columns(2, gap="medium")
+    # B. Client Background & Investment Purpose + C. Investment Objectives
+    col_bg, col_obj = st.columns([1.05, 1.0], gap="medium")
+
+    with col_bg:
+        st.markdown(
+            '<div class="sec01-heading">B. Client Background &amp; Investment Purpose</div>',
+            unsafe_allow_html=True,
+        )
+        bg_html = (
+            '<div class="advisory-panel">'
+            f'<div style="font-size:13.5px;color:{COLOR_NAVY};line-height:1.6;">'
+            'The client is <strong>55 years old</strong> and approaching retirement, seeking to '
+            'prepare sufficient financial resources for retirement while continuing to grow '
+            'personal wealth over the medium-to-long term.'
+            '</div>'
+            '<div class="bg-highlight-strip">'
+            'The investment mandate is designed to balance <strong>capital appreciation</strong> and '
+            '<strong>risk control</strong>, taking into account the client&#39;s '
+            '<strong>moderate risk tolerance</strong> and <strong>five-year investment horizon</strong> '
+            f'with an initial commitment of <strong>VND {cap_bn:,.0f} billion</strong>.'
+            '</div>'
+            '<div style="margin-top:12px;display:flex;flex-wrap:wrap;gap:8px;">'
+            f'<span style="background:{COLOR_LIGHT_PINK};color:{COLOR_NAVY};font-size:11.5px;font-weight:700;padding:4px 10px;border-radius:6px;">'
+            'Stage: Pre-Retirement Planning'
+            '</span>'
+            f'<span style="background:#E6F0EC;color:#3B6658;font-size:11.5px;font-weight:700;padding:4px 10px;border-radius:6px;">'
+            'Focus: Capital Growth &amp; Downside Control'
+            '</span>'
+            '</div>'
+            '</div>'
+        )
+        st.markdown(bg_html, unsafe_allow_html=True)
 
     with col_obj:
         st.markdown(
-            '<div class="sec01-section-label">B. Investment Objectives</div>',
+            '<div class="sec01-heading">C. Investment Objectives</div>',
             unsafe_allow_html=True,
         )
-        objectives = [
+        objectives: List[Tuple[str, str, str]] = [
             (
                 "1",
-                "Long-term capital appreciation",
-                "Compound equity wealth across a multi-year holding period.",
+                "Retirement Preparation",
+                "Build sufficient financial resources to support the client's retirement and provide long-term financial security.",
             ),
             (
                 "2",
-                "Retirement preparation",
-                "Build a dedicated capital reserve for post-retirement financial security.",
+                "Long-term Capital Appreciation",
+                "Achieve sustainable wealth growth through a disciplined investment approach over a five-year period.",
             ),
             (
                 "3",
-                "Balanced risk and return",
-                "Align portfolio volatility with a moderate risk tolerance.",
-            ),
-            (
-                "4",
-                "Portfolio diversification across three industries",
-                "Reduce single-sector concentration across healthcare, construction materials, and logistics.",
+                "Balanced Risk and Return",
+                "Seek a reasonable balance between expected investment returns and potential downside risks, consistent with the client's moderate risk profile.",
             ),
         ]
-        obj_html_parts = ['<div class="mandate-box">']
-        for num, title, desc in objectives:
-            obj_html_parts.append(
-                '<div class="obj-item">'
-                f'<span class="obj-num">{html.escape(num)}</span>'
+        obj_parts = ['<div class="advisory-panel">']
+        for idx_str, title_str, desc_str in objectives:
+            obj_parts.append(
+                '<div class="obj-card-row">'
+                f'<span class="obj-badge">{html.escape(idx_str)}</span>'
                 '<div>'
-                f'<div style="font-weight:700;color:#0F172A;">{html.escape(title)}</div>'
-                f'<div style="font-size:12.5px;color:#475569;margin-top:2px;">{html.escape(desc)}</div>'
+                f'<div class="obj-title">{html.escape(title_str)}</div>'
+                f'<div class="obj-desc">{html.escape(desc_str)}</div>'
                 '</div>'
                 '</div>'
             )
-        obj_html_parts.append("</div>")
-        st.markdown("".join(obj_html_parts), unsafe_allow_html=True)
-
-    with col_con:
-        st.markdown(
-            '<div class="sec01-section-label">C. Investment Constraints</div>',
-            unsafe_allow_html=True,
-        )
-        universe_str = ", ".join(TICKERS)
-        constraints = [
-            ("Investment Horizon", f"{horizon_yrs} years"),
-            ("Risk Tolerance", "Moderate"),
-            ("Initial Capital", f"VND {cap_bn:,.0f} billion (VND {cap_vnd:,.0f})"),
-            ("Target Return", f"{target_ret_pct:.0f}% provisional reference"),
-            ("Investment Universe", universe_str),
-        ]
-        con_html_parts = ['<div class="mandate-box">']
-        for k_label, v_val in constraints:
-            con_html_parts.append(
-                '<div class="constraint-row">'
-                f'<span style="font-weight:600;color:#475569;">{html.escape(k_label)}</span>'
-                f'<span style="font-weight:700;color:#0F172A;text-align:right;">{html.escape(v_val)}</span>'
-                '</div>'
-            )
-        con_html_parts.append("</div>")
-        st.markdown("".join(con_html_parts), unsafe_allow_html=True)
+        obj_parts.append("</div>")
+        st.markdown("".join(obj_parts), unsafe_allow_html=True)
 
     st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
 
-    # D. Approved Investment Mandate
+    # D. Investment Constraints & Preferences
     st.markdown(
-        '<div class="sec01-section-label">D. Approved Investment Mandate</div>',
+        '<div class="sec01-heading">D. Investment Constraints &amp; Preferences</div>',
         unsafe_allow_html=True,
     )
 
-    table_rows_html: List[str] = []
-    bar_segments_html: List[str] = []
-    legend_parts_html: List[str] = []
+    constraint_rows: List[Tuple[str, str, str]] = [
+        ("Risk Tolerance", "Moderate", COLOR_SAGE_GREEN),
+        ("Investment Horizon", f"{horizon_yrs} Years", COLOR_NAVY),
+        ("Initial Capital", f"VND {cap_bn:,.0f} Billion", COLOR_TERRACOTTA),
+        ("Expected Annualized Return", f"{target_ret_pct:.0f}% (Provisional)", "#4E8272"),
+        ("Investment Market", inv_market, COLOR_NAVY),
+        ("Investment Purpose", inv_purpose, COLOR_NAVY),
+    ]
 
-    total_weight = 0.0
-    total_cap_bn = 0.0
-
-    for t in TICKERS:
-        w = float(APPROVED_WEIGHTS[t])
-        alloc_bn = w * cap_bn
-        alloc_vnd = w * cap_vnd
-        total_weight += w
-        total_cap_bn += alloc_bn
-
-        meta = STOCK_DETAILS.get(
-            t, {"company": t, "industry": "Equity", "color": "#1B4F72"}
-        )
-        col = meta["color"]
-
-        table_rows_html.append(
+    t_rows_html: List[str] = []
+    for crit, req, accent in constraint_rows:
+        t_rows_html.append(
             "<tr>"
-            f"<td style='font-weight:800;color:{col};'>{html.escape(t)} ({html.escape(meta['company'])})</td>"
-            f"<td style='color:#334155;'>{html.escape(meta['industry'])}</td>"
-            f"<td style='text-align:right;font-weight:700;'>{w * 100.0:.1f}%</td>"
-            f"<td style='text-align:right;font-weight:700;'>VND {alloc_bn:,.3f} bn</td>"
-            f"<td style='text-align:right;font-family:monospace;color:#334155;'>VND {alloc_vnd:,.0f}</td>"
+            f"<td style='font-weight:700;width:36%;'>{html.escape(crit)}</td>"
+            f"<td style='font-weight:700;color:{accent};'>{html.escape(req)}</td>"
             "</tr>"
         )
 
-        bar_segments_html.append(
-            f'<div style="width:{w * 100.0:.4f}%;background:{col};" '
-            f'title="{html.escape(t)}: {w * 100.0:.1f}% (VND {alloc_bn:,.3f} bn)"></div>'
-        )
-        legend_parts_html.append(
-            f'<span style="color:{col};font-weight:700;">{html.escape(t)}: {w * 100.0:.1f}% (VND {alloc_bn:,.3f} bn)</span>'
-        )
-
-    table_rows_html.append(
-        "<tr style='background:#F8FAFC;border-top:2px solid #CBD5E1;'>"
-        "<td style='font-weight:800;color:#0F172A;'>Total</td>"
-        "<td style='font-weight:600;color:#475569;'>3 Diversified Sectors</td>"
-        f"<td style='text-align:right;font-weight:800;color:#15803D;'>{total_weight * 100.0:.0f}%</td>"
-        f"<td style='text-align:right;font-weight:800;color:#0F172A;'>VND {total_cap_bn:,.3f} bn</td>"
-        f"<td style='text-align:right;font-weight:800;font-family:monospace;color:#0F172A;'>VND {cap_vnd:,.0f}</td>"
-        "</tr>"
-    )
-
-    mandate_table_html = (
-        '<table class="sec01-table">'
+    st.markdown(
+        '<table class="constraints-table">'
         "<thead><tr>"
-        "<th>Stock</th>"
-        "<th>Industry</th>"
-        "<th style='text-align:right;'>Approved Weight</th>"
-        "<th style='text-align:right;'>Capital Allocation</th>"
-        "<th style='text-align:right;'>Exact Amount (VND)</th>"
+        "<th>Criteria</th>"
+        "<th>Client Requirement</th>"
         "</tr></thead>"
-        f"<tbody>{''.join(table_rows_html)}</tbody>"
-        "</table>"
+        f"<tbody>{''.join(t_rows_html)}</tbody>"
+        "</table>",
+        unsafe_allow_html=True,
     )
-    st.markdown(mandate_table_html, unsafe_allow_html=True)
 
-    alloc_bar_html = (
-        '<div style="margin-top:10px;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:8px;padding:10px 14px;">'
-        '<div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:6px;">'
-        f'<span>{" &nbsp;|&nbsp; ".join(legend_parts_html)}</span>'
-        f'<span style="font-weight:800;color:#15803D;">Total Approved Mandate: {total_weight * 100.0:.0f}% (VND {cap_bn:,.3f} bn)</span>'
-        '</div>'
-        '<div style="width:100%;height:14px;border-radius:7px;overflow:hidden;display:flex;background:#E2E8F0;">'
-        f'{"".join(bar_segments_html)}'
-        '</div>'
-        '</div>'
+    st.markdown("<div style='height: 14px;'></div>", unsafe_allow_html=True)
+
+    # E. Investment Philosophy
+    st.markdown(
+        '<div class="sec01-heading">E. Investment Philosophy</div>',
+        unsafe_allow_html=True,
     )
-    st.markdown(alloc_bar_html, unsafe_allow_html=True)
+
+    philosophy_statement = (
+        "A balanced investment approach designed to support retirement preparation "
+        "and long-term capital appreciation while maintaining a moderate level of risk "
+        "over a five-year investment horizon."
+    )
+
+    st.markdown(
+        '<div class="philosophy-box">'
+        '<div class="philosophy-label">Client Advisory Mandate &amp; Philosophy</div>'
+        f'<p class="philosophy-quote">&ldquo;{html.escape(philosophy_statement)}&rdquo;</p>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
 
 if __name__ == "__main__":
