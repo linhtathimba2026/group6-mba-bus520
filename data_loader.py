@@ -229,6 +229,11 @@ WORKBOOK_LINH_CANDIDATES: List[str] = [
     "LINH - STEP 4 UPDATE.xlsx",
 ]
 
+WORKBOOK_MARKOWITZ_CANDIDATES: List[str] = [
+    "DHG_BMP_GMD_Markowitz_PV (1).xlsx",
+    "DHG_BMP_GMD_Markowitz_PV.xlsx",
+]
+
 
 def format_industry_metric_value(val: Any, unit: str, pct_decimals: int = 1) -> str:
     """Format an Excel metric value cleanly according to its unit without altering raw data."""
@@ -266,14 +271,18 @@ def _resolve_workbook(candidates: List[str]) -> Path:
     )
 
 
-def _find_row_containing(ws: Any, target_text: str, col_idx: int = 1, max_scan: int = 100) -> int:
+def _find_row_containing(
+    ws: Any, target_text: str, col_idx: int = 1, max_scan: int = 100
+) -> int:
     """Dynamically locate the 1-based row index containing target_text in col_idx."""
     target_low = target_text.strip().lower()
     for r in range(1, min(ws.max_row, max_scan) + 1):
         val = ws.cell(r, col_idx).value
         if val is not None and target_low in str(val).strip().lower():
             return r
-    raise ValueError(f"Could not locate '{target_text}' in column {col_idx} of '{ws.title}'.")
+    raise ValueError(
+        f"Could not locate '{target_text}' in column {col_idx} of '{ws.title}'."
+    )
 
 
 @st.cache_data(show_spinner=False)
@@ -281,8 +290,8 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
     """Load 4.4B CHÂU ĐÃ LÀM LẠI.xlsx (sheet '4.4B') and compute exact workbook ratios.
 
     Separates:
-      - Simulation period (29 price dates -> 28 daily return observations)
-      - Pre-investment period (1,241 price dates -> 1,240 daily return observations)
+    - Simulation period (29 price dates -> 28 daily return observations)
+    - Pre-investment period (1,241 price dates -> 1,240 daily return observations)
     Reads weights, risk-free rate (5.5%), and trading days/year (252) directly from cells.
     """
     path = _resolve_workbook(WORKBOOK_44B_CANDIDATES)
@@ -299,9 +308,15 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
             input_map[str(lbl).strip().lower()] = float(val)
 
     weights = {
-        "DHG": input_map.get("weight – dhg", input_map.get("weight - dhg", APPROVED_WEIGHTS["DHG"])),
-        "BMP": input_map.get("weight – bmp", input_map.get("weight - bmp", APPROVED_WEIGHTS["BMP"])),
-        "GMD": input_map.get("weight – gmd", input_map.get("weight - gmd", APPROVED_WEIGHTS["GMD"])),
+        "DHG": input_map.get(
+            "weight – dhg", input_map.get("weight - dhg", APPROVED_WEIGHTS["DHG"])
+        ),
+        "BMP": input_map.get(
+            "weight – bmp", input_map.get("weight - bmp", APPROVED_WEIGHTS["BMP"])
+        ),
+        "GMD": input_map.get(
+            "weight – gmd", input_map.get("weight - gmd", APPROVED_WEIGHTS["GMD"])
+        ),
     }
     rf_annual = input_map.get("risk-free rate rf (annual)", 0.055)
     trading_days = int(round(input_map.get("trading days per year (n)", 252)))
@@ -309,7 +324,9 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
     # Locate SIMULATION PERIOD and PRE-INVESTMENT PERIOD header rows dynamically
     sim_banner_row = _find_row_containing(ws, "SIMULATION PERIOD", col_idx=1, max_scan=40)
     sim_header_row = sim_banner_row + 1
-    pre_banner_row = _find_row_containing(ws, "PRE-INVESTMENT PERIOD", col_idx=1, max_scan=90)
+    pre_banner_row = _find_row_containing(
+        ws, "PRE-INVESTMENT PERIOD", col_idx=1, max_scan=90
+    )
     pre_header_row = pre_banner_row + 1
 
     def _extract_block(start_row: int, end_row: int) -> pd.DataFrame:
@@ -621,7 +638,9 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     )
 
     # Read Stop-Loss Calibration & Risk Budgeting table (dynamically located around row 47-51)
-    calib_title_row = _find_row_containing(ws_42, "STOP-LOSS CALIBRATION", col_idx=1, max_scan=60)
+    calib_title_row = _find_row_containing(
+        ws_42, "STOP-LOSS CALIBRATION", col_idx=1, max_scan=60
+    )
     calib_header_row = calib_title_row + 1
     calib_records: List[Dict[str, Any]] = []
     for r in range(calib_header_row + 1, calib_header_row + 4):
@@ -648,7 +667,7 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     # Apply workbook stop-loss thresholds and compute daily portfolio values & drift
     for t in TICKERS:
         entry_px = float(df_stop.loc[0, t])
-        sl_mag = float(calib_by_ticker[t]["Final Stop-Loss"])  # e.g., 0.10 or 0.15
+        sl_mag = float(calib_by_ticker[t]["Final Stop-Loss"])
         thresh = -abs(sl_mag)
         df_stop[f"{t}_daily_ret"] = df_stop[t].pct_change()
         df_stop[f"{t}_cum_chg"] = (df_stop[t] - entry_px) / entry_px
@@ -659,7 +678,6 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
             "TRIGGER STOP-LOSS (Sell)",
             "Safe - Hold",
         )
-        # 3-tier monitoring status: Triggered (<= thresh), Warning (within 3% buffer), Safe - Hold
         df_stop[f"{t}_status"] = np.select(
             [
                 df_stop[f"{t}_cum_chg"] <= thresh,
@@ -681,7 +699,9 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     df_stop["Portfolio_Daily_Return"] = df_stop["Portfolio_Value_VND"].pct_change()
 
     for t in TICKERS:
-        df_stop[f"{t}_actual_weight"] = df_stop[f"{t}_val_VND"] / df_stop["Equity_Value_VND"]
+        df_stop[f"{t}_actual_weight"] = (
+            df_stop[f"{t}_val_VND"] / df_stop["Equity_Value_VND"]
+        )
 
     # 2. Sheet '4.4 Benchmark': Portfolio vs VN-Index performance
     ws_bm = wb["4.4 Benchmark"]
@@ -798,12 +818,64 @@ def load_section04_data() -> Dict[str, Any]:
     }
 
 
+def _compute_analytical_efficient_frontier(
+    mu_vec: np.ndarray, cov_mat: np.ndarray, n_grid: int = 80
+) -> pd.DataFrame:
+    """Compute long-only (w >= 0, sum(w) = 1) 3-asset Efficient Frontier curve."""
+    # Dense simplex grid + exact pair edges for smooth lower-volatility envelope
+    steps = np.linspace(0.0, 1.0, n_grid + 1)
+    candidates: List[np.ndarray] = []
+    for w0 in steps:
+        for w1 in steps:
+            if w0 + w1 <= 1.0 + 1e-9:
+                w2 = max(0.0, 1.0 - w0 - w1)
+                candidates.append(np.array([w0, w1, w2], dtype=float))
+
+    W = np.array(candidates, dtype=float)
+    rets = W @ mu_vec
+    vols = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", W, cov_mat, W), 0.0))
+
+    min_vol_idx = int(np.argmin(vols))
+    gmvp_ret = float(rets[min_vol_idx])
+    max_ret = float(np.max(mu_vec))
+
+    if max_ret <= gmvp_ret + 1e-9:
+        return pd.DataFrame(
+            [{"Expected_Return": gmvp_ret, "Volatility": float(vols[min_vol_idx])}]
+        )
+
+    bins = np.linspace(gmvp_ret, max_ret, 65)
+    ef_points: List[Dict[str, float]] = [
+        {"Expected_Return": gmvp_ret, "Volatility": float(vols[min_vol_idx])}
+    ]
+    for i in range(len(bins) - 1):
+        low_r, high_r = bins[i], bins[i + 1]
+        mask = (rets >= low_r) & (rets <= high_r + 1e-12)
+        if np.any(mask):
+            sub_idx = np.where(mask)[0]
+            best = sub_idx[int(np.argmin(vols[sub_idx]))]
+            if float(vols[best]) >= ef_points[-1]["Volatility"] - 1e-6:
+                ef_points.append(
+                    {
+                        "Expected_Return": float(rets[best]),
+                        "Volatility": float(vols[best]),
+                    }
+                )
+
+    return pd.DataFrame(ef_points).drop_duplicates().reset_index(drop=True)
+
+
 @st.cache_data(show_spinner=False)
 def load_markowitz_frontier() -> Dict[str, Any]:
     """Load Monte Carlo efficient frontier portfolios and covariance inputs."""
-    path = _resolve_workbook(["DHG_BMP_GMD_Markowitz_PV (1).xlsx"])
+    path = _resolve_workbook(WORKBOOK_MARKOWITZ_CANDIDATES)
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    ws = wb["Efficient Frontier"]
+    sheet_name = (
+        "Efficient Frontier"
+        if "Efficient Frontier" in wb.sheetnames
+        else wb.sheetnames[0]
+    )
+    ws = wb[sheet_name]
 
     mu_vec = np.array(
         [ws["M3"].value, ws["N3"].value, ws["O3"].value], dtype=float
@@ -817,192 +889,106 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         dtype=float,
     )
 
-    sim_records = []
-    for row in ws.iter_rows(min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True):
-        port_id, _, _, _, w_dhg, w_bmp, w_gmd, port_std, port_er, pv_11 = row
-        if port_id is not None and w_dhg is not None and port_std is not None:
-            sim_records.append(
-                {
-                    "Portfolio_ID": int(port_id),
-                    "Weight_DHG": float(w_dhg),
-                    "Weight_BMP": float(w_bmp),
-                    "Weight_GMD": float(w_gmd),
-                    "Volatility": float(port_std),
-                    "Expected_Return": float(port_er),
-                    "PV_at_11pct_Bn": float(pv_11),
-                }
-            )
+    initial_capital_bn = INITIAL_CAPITAL_VND / 1e9
+    horizon_years = HORIZON_YEARS
+    discount_rate = TARGET_ANNUAL_RETURN
+
+    sim_records: List[Dict[str, float]] = []
+    for row in ws.iter_rows(
+        min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True
+    ):
+        port_id = row[0]
+        w_dhg, w_bmp, w_gmd = row[1], row[2], row[3]
+        if w_dhg is None or w_bmp is None or w_gmd is None:
+            continue
+        try:
+            w_arr = np.array([float(w_dhg), float(w_bmp), float(w_gmd)], dtype=float)
+        except (TypeError, ValueError):
+            continue
+
+        exp_ret = (
+            float(row[4])
+            if isinstance(row[4], (int, float))
+            else float(np.dot(w_arr, mu_vec))
+        )
+        variance = (
+            float(row[5])
+            if isinstance(row[5], (int, float))
+            else float(w_arr.T @ cov_mat @ w_arr)
+        )
+        volatility = (
+            float(row[6])
+            if isinstance(row[6], (int, float))
+            else float(np.sqrt(max(variance, 0.0)))
+        )
+        fv_bn = (
+            float(row[9])
+            if isinstance(row[9], (int, float))
+            else float(initial_capital_bn * ((1.0 + exp_ret) ** horizon_years))
+        )
+        pv_bn = (
+            float(row[8])
+            if isinstance(row[8], (int, float))
+            else float(fv_bn / ((1.0 + discount_rate) ** horizon_years))
+        )
+
+        sim_records.append(
+            {
+                "Portfolio_ID": float(port_id) if isinstance(port_id, (int, float)) else 0.0,
+                "w_DHG": float(w_arr[0]),
+                "w_BMP": float(w_arr[1]),
+                "w_GMD": float(w_arr[2]),
+                "Expected_Return": exp_ret,
+                "Variance": variance,
+                "Volatility": volatility,
+                "Present_Value_Bn": pv_bn,
+                "Projected_Value_Yr5_Bn": fv_bn,
+            }
+        )
+
     wb.close()
 
     df_sim = pd.DataFrame(sim_records)
-    df_sim["Sharpe_Proxy"] = (
-        df_sim["Expected_Return"] - RISK_FREE_RATE_ANNUAL
-    ) / df_sim["Volatility"]
-
-    min_var_row = df_sim.loc[df_sim["Volatility"].idxmin()].to_dict()
-    max_sharpe_row = df_sim.loc[df_sim["Sharpe_Proxy"].idxmax()].to_dict()
-
-    w_approved = np.array([APPROVED_WEIGHTS[t] for t in TICKERS], dtype=float)
-    approved_er = float(w_approved @ mu_vec)
-    approved_vol = float(np.sqrt(w_approved @ cov_mat @ w_approved * TRADING_DAYS_PER_YEAR))
-    approved_pv_bn = (
-        (INITIAL_CAPITAL_VND / 1e9)
-        * ((1.0 + approved_er) / (1.0 + TARGET_ANNUAL_RETURN)) ** HORIZON_YEARS
-    )
-    approved_sharpe = (approved_er - RISK_FREE_RATE_ANNUAL) / approved_vol
+    df_ef = _compute_analytical_efficient_frontier(mu_vec, cov_mat)
 
     return {
         "source_file": path.name,
-        "asset_expected_returns": dict(zip(TICKERS, mu_vec.tolist())),
-        "cov_matrix_daily": cov_mat,
+        "sheet_name": sheet_name,
+        "mu_vec": mu_vec,
+        "cov_mat": cov_mat,
+        "asset_returns": {t: float(mu_vec[i]) for i, t in enumerate(TICKERS)},
         "df_sim": df_sim,
-        "min_var_ref": min_var_row,
-        "max_sharpe_ref": max_sharpe_row,
-        "approved_metrics": {
-            "Expected_Return": approved_er,
-            "Volatility": approved_vol,
-            "PV_at_11pct_Bn": approved_pv_bn,
-            "Sharpe_Proxy": approved_sharpe,
-        },
+        "df_ef": df_ef,
+        "orig_weights": dict(APPROVED_WEIGHTS),
+        "initial_capital_bn": initial_capital_bn,
+        "horizon_years": horizon_years,
+        "discount_rate": discount_rate,
     }
 
 
-def _parse_industry_worksheet(
-    ws: Any,
-    industry_name: str,
-    sheet_name: str,
-    ordered_tickers: List[str],
-) -> Tuple[pd.DataFrame, Dict[str, str]]:
-    """Parse one industry comparison sheet dynamically without hardcoded row indices."""
-    catalog_by_excel = {
-        item["excel_metric"].strip().lower(): item
-        for item in INDUSTRY_METRIC_CATALOG
-    }
-    tickers_set = set(ordered_tickers)
-    title_text = ""
-    note_text = ""
-    period_cols = list(INDUSTRY_REPORTING_PERIODS)
-    current_excel_group = ""
-    current_metric_raw = ""
-    raw_records: List[Dict[str, Any]] = []
+def compute_portfolio_markowitz_pv(
+    weights: Dict[str, float],
+    mu_vec: np.ndarray,
+    cov_mat: np.ndarray,
+    initial_capital_bn: float = INITIAL_CAPITAL_VND / 1e9,
+    horizon_years: int = HORIZON_YEARS,
+    discount_rate: float = TARGET_ANNUAL_RETURN,
+) -> Dict[str, float]:
+    """Compute Markowitz return, variance, volatility, Year-5 FV, and PV (in VND bn)."""
+    w = np.array([float(weights[t]) for t in TICKERS], dtype=float)
+    exp_ret = float(np.dot(w, mu_vec))
+    variance = float(w.T @ cov_mat @ w)
+    volatility = float(np.sqrt(max(variance, 0.0)))
 
-    for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
-        c0 = str(row[0]).strip() if row[0] is not None else ""
-        if not c0:
-            continue
-
-        if r_idx == 1:
-            title_text = c0
-            continue
-        if r_idx == 2:
-            note_text = c0
-            continue
-
-        if len(row) > 1 and str(row[1]).strip() == "2021":
-            current_excel_group = c0
-            period_cols = [
-                str(cell).strip()
-                for cell in row[1 : 1 + len(INDUSTRY_REPORTING_PERIODS)]
-                if cell is not None
-            ]
-            continue
-
-        if c0 not in tickers_set and all(
-            cell is None for cell in row[1 : 1 + len(period_cols)]
-        ):
-            current_metric_raw = c0
-            continue
-
-        if c0 in tickers_set and current_metric_raw:
-            meta = catalog_by_excel.get(current_metric_raw.lower())
-            if meta is None:
-                continue
-            rec: Dict[str, Any] = {
-                "Industry": industry_name,
-                "Sheet": sheet_name,
-                "Group": meta["group"],
-                "Excel_Group": current_excel_group,
-                "Excel_Metric": meta["excel_metric"],
-                "Metric": meta["label"],
-                "Unit": meta["unit"],
-                "Direction": meta["direction"],
-                "Ticker": c0,
-            }
-            for idx, period in enumerate(period_cols):
-                raw_val = row[idx + 1] if (idx + 1) < len(row) else None
-                try:
-                    rec[period] = float(raw_val) if raw_val is not None else np.nan
-                except (TypeError, ValueError):
-                    rec[period] = np.nan
-            raw_records.append(rec)
-
-    df_sheet = pd.DataFrame(raw_records)
-    if df_sheet.empty:
-        raise ValueError(
-            f"No financial records parsed from worksheet '{sheet_name}'."
-        )
-
-    metric_order = [item["label"] for item in INDUSTRY_METRIC_CATALOG]
-    df_sheet["Metric"] = pd.Categorical(
-        df_sheet["Metric"], categories=metric_order, ordered=True
+    projected_yr5_bn = float(initial_capital_bn * ((1.0 + exp_ret) ** horizon_years))
+    present_value_bn = float(
+        projected_yr5_bn / ((1.0 + discount_rate) ** horizon_years)
     )
-    df_sheet["Ticker"] = pd.Categorical(
-        df_sheet["Ticker"], categories=ordered_tickers, ordered=True
-    )
-    df_sheet = df_sheet.sort_values(["Metric", "Ticker"]).reset_index(drop=True)
-    df_sheet["Metric"] = df_sheet["Metric"].astype(str)
-    df_sheet["Ticker"] = df_sheet["Ticker"].astype(str)
-
-    meta_info = {
-        "title": title_text,
-        "note": note_text,
-        "sheet": sheet_name,
-    }
-    return df_sheet, meta_info
-
-
-@st.cache_data(show_spinner=False)
-def load_industry_comparison() -> Dict[str, Any]:
-    """Load all 3 industry comparison sheets from Step 3.1 Main comparison.xlsx."""
-    path = _resolve_workbook(["Step 3.1 Main comparison.xlsx"])
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-
-    by_industry: Dict[str, pd.DataFrame] = {}
-    sheet_meta: Dict[str, Dict[str, str]] = {}
-    all_frames: List[pd.DataFrame] = []
-
-    for industry_name, cfg in INDUSTRY_COMPANIES.items():
-        sheet_name = cfg["sheet"]
-        if sheet_name not in wb.sheetnames:
-            wb.close()
-            raise KeyError(
-                f"Expected worksheet '{sheet_name}' not found in '{path.name}'. "
-                f"Available sheets: {wb.sheetnames}"
-            )
-        df_ind, meta = _parse_industry_worksheet(
-            ws=wb[sheet_name],
-            industry_name=industry_name,
-            sheet_name=sheet_name,
-            ordered_tickers=cfg["tickers"],
-        )
-        by_industry[industry_name] = df_ind
-        sheet_meta[industry_name] = meta
-        all_frames.append(df_ind)
-
-    wb.close()
-    df_all = pd.concat(all_frames, ignore_index=True)
 
     return {
-        "source_file": path.name,
-        "periods": list(INDUSTRY_REPORTING_PERIODS),
-        "industries": list(INDUSTRY_COMPANIES.keys()),
-        "by_industry": by_industry,
-        "sheet_meta": sheet_meta,
-        "df_all": df_all,
+        "Expected_Return": exp_ret,
+        "Variance": variance,
+        "Volatility": volatility,
+        "Projected_Value_Yr5_Bn": projected_yr5_bn,
+        "Present_Value_Bn": present_value_bn,
     }
-
-
-@st.cache_data(show_spinner=False)
-def load_fundamental_comparison() -> Dict[str, Any]:
-    """Backward-compatible alias returning the Step 3.1 industry comparison dataset."""
-    return load_industry_comparison()
