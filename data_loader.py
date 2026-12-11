@@ -12,7 +12,6 @@ import unicodedata
 import numpy as np
 import openpyxl
 import pandas as pd
-from scipy.optimize import minimize
 import streamlit as st
 
 try:
@@ -1097,29 +1096,84 @@ def load_section04_data() -> Dict[str, Any]:
     }
 
 
+def _solve_long_only_min_var_numpy(
+    mu_vec: np.ndarray, cov_mat_annual: np.ndarray, target_r: Optional[float] = None
+) -> np.ndarray:
+    """Exact pure-NumPy active-set KKT solver for long-only min-variance QP."""
+    n = len(mu_vec)
+    best_w: Optional[np.ndarray] = None
+    best_var = np.inf
+
+    for mask in range(1, 1 << n):
+        idx = [i for i in range(n) if (mask >> i) & 1]
+        k = len(idx)
+        c_sub = cov_mat_annual[np.ix_(idx, idx)]
+        mu_sub = mu_vec[idx]
+        ones = np.ones(k, dtype=float)
+
+        if target_r is None:
+            kkt = np.zeros((k + 1, k + 1), dtype=float)
+            kkt[:k, :k] = c_sub
+            kkt[:k, k] = ones
+            kkt[k, :k] = ones
+            rhs = np.zeros(k + 1, dtype=float)
+            rhs[k] = 1.0
+            try:
+                sol = np.linalg.solve(kkt, rhs)
+            except np.linalg.LinAlgError:
+                continue
+            w_sub = sol[:k]
+        else:
+            if k == 1:
+                if abs(float(mu_sub[0]) - target_r) > 1e-8:
+                    continue
+                w_sub = np.array([1.0], dtype=float)
+            else:
+                kkt = np.zeros((k + 2, k + 2), dtype=float)
+                kkt[:k, :k] = c_sub
+                kkt[:k, k] = ones
+                kkt[:k, k + 1] = mu_sub
+                kkt[k, :k] = ones
+                kkt[k + 1, :k] = mu_sub
+                rhs = np.zeros(k + 2, dtype=float)
+                rhs[k] = 1.0
+                rhs[k + 1] = target_r
+                try:
+                    sol = np.linalg.solve(kkt, rhs)
+                except np.linalg.LinAlgError:
+                    continue
+                w_sub = sol[:k]
+
+        if np.all(w_sub >= -1e-11):
+            w_full = np.zeros(n, dtype=float)
+            w_full[idx] = np.clip(w_sub, 0.0, 1.0)
+            s = float(np.sum(w_full))
+            if s <= 0.0:
+                continue
+            w_full /= s
+            if (
+                target_r is not None
+                and abs(float(np.dot(w_full, mu_vec)) - target_r) > 1e-6
+            ):
+                continue
+            var = float(w_full.T @ cov_mat_annual @ w_full)
+            if var < best_var:
+                best_var = var
+                best_w = w_full
+
+    if best_w is None:
+        ref = target_r if target_r is not None else float(np.mean(mu_vec))
+        i_best = int(np.argmin(np.abs(mu_vec - ref)))
+        best_w = np.zeros(n, dtype=float)
+        best_w[i_best] = 1.0
+    return best_w
+
+
 def _compute_analytical_efficient_frontier(
     mu_vec: np.ndarray, cov_mat_annual: np.ndarray, n_points: int = 120
 ) -> pd.DataFrame:
-    """Compute exact long-only (w >= 0, sum(w) = 1) Markowitz Efficient Frontier via QP."""
-    n_assets = len(mu_vec)
-    bounds = [(0.0, 1.0)] * n_assets
-    sum_constraint = {"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)}
-
-    # 1. Global Minimum Variance Portfolio (GMVP)
-    res_gmvp = minimize(
-        lambda w: float(w.T @ cov_mat_annual @ w),
-        x0=np.full(n_assets, 1.0 / n_assets, dtype=float),
-        method="SLSQP",
-        bounds=bounds,
-        constraints=[sum_constraint],
-        options={"ftol": 1e-12, "maxiter": 500},
-    )
-    if res_gmvp.success:
-        w_gmvp = np.clip(res_gmvp.x, 0.0, 1.0)
-        w_gmvp /= float(np.sum(w_gmvp))
-    else:
-        w_gmvp = np.full(n_assets, 1.0 / n_assets, dtype=float)
-
+    """Compute exact long-only (w >= 0, sum(w) = 1) Markowitz Efficient Frontier."""
+    w_gmvp = _solve_long_only_min_var_numpy(mu_vec, cov_mat_annual, target_r=None)
     gmvp_ret = float(np.dot(w_gmvp, mu_vec))
     gmvp_vol = float(np.sqrt(max(float(w_gmvp.T @ cov_mat_annual @ w_gmvp), 0.0)))
 
@@ -1139,7 +1193,6 @@ def _compute_analytical_efficient_frontier(
             ]
         )
 
-    # 2. Minimum-variance portfolios across target expected returns [gmvp_ret, max_ret]
     target_returns = np.linspace(gmvp_ret, max_ret, n_points)
     ef_points: List[Dict[str, float]] = [
         {
@@ -1151,32 +1204,10 @@ def _compute_analytical_efficient_frontier(
         }
     ]
 
-    w_prev = w_gmvp.copy()
     for target_r in target_returns[1:]:
-        if abs(target_r - max_ret) < 1e-10:
-            w_opt = np.zeros(n_assets, dtype=float)
-            w_opt[max_ret_idx] = 1.0
-        else:
-            res = minimize(
-                lambda w: float(w.T @ cov_mat_annual @ w),
-                x0=w_prev,
-                method="SLSQP",
-                bounds=bounds,
-                constraints=[
-                    sum_constraint,
-                    {
-                        "type": "eq",
-                        "fun": lambda w, tr=float(target_r): float(np.dot(w, mu_vec) - tr),
-                    },
-                ],
-                options={"ftol": 1e-12, "maxiter": 500},
-            )
-            if not res.success:
-                continue
-            w_opt = np.clip(res.x, 0.0, 1.0)
-            w_opt /= float(np.sum(w_opt))
-            w_prev = w_opt
-
+        w_opt = _solve_long_only_min_var_numpy(
+            mu_vec, cov_mat_annual, target_r=float(target_r)
+        )
         opt_ret = float(np.dot(w_opt, mu_vec))
         opt_vol = float(np.sqrt(max(float(w_opt.T @ cov_mat_annual @ w_opt), 0.0)))
         if opt_vol >= ef_points[-1]["Volatility"] - 1e-7:
