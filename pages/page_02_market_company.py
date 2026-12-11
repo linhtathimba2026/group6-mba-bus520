@@ -1,949 +1,745 @@
-"""Section 02 – Market & Company Analysis (Interactive Industry Peer Comparison).
+"""Section 02 – Market & Company Analysis.
 
-Reads directly from 'Step 3.1 Main comparison.xlsx' across 3 industry sheets:
-  - Healthcare & Pharmaceuticals ('DHG-TRA-IMP'): DHG, TRA, IMP
-  - Construction Materials ('BMP-HT1-VGC'): BMP, HT1, VGC
-  - Logistics & Port Operations ('GMD-VSC-PDN'): GMD, VSC, PDN
+Interactive fundamental and valuation comparison across the three portfolio industries
+and nine peer companies from 'Step 3.1 Main comparison.xlsx' via load_industry_comparison().
 """
 
 import html
+import re
 from typing import Any, Dict, List
-import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 from data_loader import (
-    APPROVED_WEIGHTS,
     INDUSTRY_COMPANIES,
     INDUSTRY_METRIC_CATALOG,
     INDUSTRY_REPORTING_PERIODS,
+    format_industry_metric_value,
     load_industry_comparison,
 )
 
-INDUSTRY_ORDER: List[str] = [
-    "Healthcare & Pharmaceuticals",
-    "Construction Materials",
-    "Logistics & Port Operations",
-]
 
-PERIOD_CATEGORIES: List[str] = [str(p) for p in INDUSTRY_REPORTING_PERIODS]
-
-PERIOD_DISPLAY_LABELS: Dict[str, str] = {
-    "2021": "FY 2021 (Full Year)",
-    "2022": "FY 2022 (Full Year)",
-    "2023": "FY 2023 (Full Year)",
-    "2024": "FY 2024 (Full Year)",
-    "2025": "FY 2025 (Full Year)",
-    "9M/2026": "9M/2026 (Q1–Q3 Cumulative, Unannualized)",
-}
-
-OVERVIEW_KPI_SPECS: List[Dict[str, str]] = [
-    {
-        "excel_label": "Net Revenue",
-        "short_label": "Revenue",
-        "full_tooltip": "Net Revenue (VND billion, 9M/2026 cumulative)",
-        "unit": "VND bn",
-    },
-    {
-        "excel_label": "Net Profit After Tax",
-        "short_label": "NPAT",
-        "full_tooltip": "Net Profit After Tax (VND billion, 9M/2026 cumulative)",
-        "unit": "VND bn",
-    },
-    {
-        "excel_label": "Gross Profit Margin (GPM, %)",
-        "short_label": "GPM",
-        "full_tooltip": "Gross Profit Margin (%, 9M/2026)",
-        "unit": "%",
-    },
-    {
-        "excel_label": "Net Profit Margin (NPM, %)",
-        "short_label": "NPM",
-        "full_tooltip": "Net Profit Margin (%, 9M/2026)",
-        "unit": "%",
-    },
-    {
-        "excel_label": "Return on Average Equity (ROAE, %)",
-        "short_label": "ROAE",
-        "full_tooltip": "Return on Average Equity (%, 9M/2026 unannualized)",
-        "unit": "%",
-    },
-    {
-        "excel_label": "Current Ratio (CR, x)",
-        "short_label": "Current Ratio",
-        "full_tooltip": "Current Ratio (multiple x, as of 9M/2026)",
-        "unit": "x",
-    },
-]
+def _clean_company_name(raw_name: str) -> str:
+    """Remove trailing JSC suffix from company display names."""
+    cleaned = re.sub(
+        r"\s*-?\s*JSC\b\.?$", "", str(raw_name).strip(), flags=re.IGNORECASE
+    )
+    return cleaned.strip()
 
 
-def _get_val(df_ind: pd.DataFrame, metric: str, ticker: str, period: str) -> float:
-    """Retrieve a single scalar value from the active industry DataFrame."""
-    sub = df_ind[(df_ind["Metric"] == metric) & (df_ind["Ticker"] == ticker)]
-    if sub.empty or period not in sub.columns:
-        return np.nan
+def _inject_sec02_styles() -> None:
+    """Apply clean institutional styling matching the dashboard theme."""
+    st.markdown(
+        """
+        <style>
+        .sec02-header {
+            background: linear-gradient(90deg, #0F2942 0%, #1B4F72 100%);
+            color: #FFFFFF;
+            padding: 18px 22px;
+            border-radius: 10px;
+            margin-bottom: 14px;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 10px;
+            box-shadow: 0 2px 6px rgba(15, 41, 66, 0.14);
+        }
+        .sec02-title {
+            font-size: 20px;
+            font-weight: 800;
+            letter-spacing: 0.35px;
+            margin: 0;
+            color: #FFFFFF;
+        }
+        .sec02-sub {
+            font-size: 13px;
+            color: #DBEAFE;
+            margin: 4px 0 0 0;
+        }
+        .sec02-pill {
+            background: rgba(255, 255, 255, 0.14);
+            border: 1px solid rgba(255, 255, 255, 0.28);
+            color: #F8FAFC;
+            padding: 4px 11px;
+            border-radius: 999px;
+            font-size: 11.5px;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+        .sec02-section-label {
+            font-size: 13px;
+            font-weight: 700;
+            color: #1E293B;
+            text-transform: uppercase;
+            letter-spacing: 0.45px;
+            margin: 12px 0 8px 0;
+        }
+        .comp-card {
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 10px;
+            padding: 14px 16px;
+            height: 100%;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+        }
+        .comp-card-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 8px;
+            margin-bottom: 6px;
+        }
+        .comp-ticker {
+            font-size: 19px;
+            font-weight: 800;
+            letter-spacing: 0.3px;
+        }
+        .badge-holding {
+            background: #DBEAFE;
+            color: #1E40AF;
+            border: 1px solid #93C5FD;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 700;
+        }
+        .badge-peer {
+            background: #F1F5F9;
+            color: #475569;
+            border: 1px solid #CBD5E1;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .comp-name {
+            font-size: 14px;
+            font-weight: 700;
+            color: #0F172A;
+            margin-bottom: 2px;
+        }
+        .comp-meta {
+            font-size: 11.5px;
+            color: #64748B;
+            margin-bottom: 10px;
+        }
+        .comp-kv {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 5px 0;
+            border-top: 1px solid #F1F5F9;
+            font-size: 12.5px;
+        }
+        .comp-kv-label {
+            color: #475569;
+        }
+        .comp-kv-val {
+            font-weight: 700;
+            color: #0F172A;
+            font-variant-numeric: tabular-nums;
+        }
+        .period-note-banner {
+            background: #FEF3C7;
+            border-left: 4px solid #D97706;
+            color: #78350F;
+            padding: 9px 14px;
+            border-radius: 6px;
+            font-size: 12.5px;
+            margin-bottom: 12px;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _get_metric_val(
+    df_ind: pd.DataFrame,
+    metric_label: str,
+    ticker: str,
+    period: str,
+) -> Any:
+    """Safely look up a single raw Excel value without substituting estimates."""
+    if period not in df_ind.columns:
+        return None
+    sub = df_ind[(df_ind["Metric"] == metric_label) & (df_ind["Ticker"] == ticker)]
+    if sub.empty:
+        return None
     val = sub.iloc[0][period]
-    return float(val) if pd.notna(val) else np.nan
+    if pd.isna(val):
+        return None
+    return float(val)
 
 
-def _fmt_metric_val(val: Any, unit: str, pct_decimals: int = 1) -> str:
-    """Format an Excel metric value cleanly according to its unit without altering raw data."""
-    if val is None or pd.isna(val):
-        return "N/A"
-    num = float(val)
-    if unit == "VND bn":
-        return f"{num:,.0f}" if abs(num - round(num)) < 1e-6 else f"{num:,.1f}"
-    if unit == "%":
-        return f"{num:,.{pct_decimals}f}%"
-    if unit == "x":
-        return f"{num:,.2f}x"
-    if unit == "VND":
-        return f"{num:,.0f}" if abs(num - round(num)) < 1e-4 else f"{num:,.2f}"
-    return f"{num:,.2f}"
-
-
-def _format_overview_kpi_value(val: float, unit: str) -> str:
-    """Format Section A KPI numbers with full digits, thousands separators, and max 1% decimal."""
-    if val is None or pd.isna(val):
-        return "N/A"
-    num = float(val)
-    if unit == "VND bn":
-        return f"{num:,.0f}" if abs(num - round(num)) < 1e-6 else f"{num:,.1f}"
-    if unit == "%":
-        return f"{num:,.1f}%"
-    if unit == "x":
-        return f"{num:,.2f}x"
-    return f"{num:,.2f}"
-
-
-def _render_company_overview_card(
+def _latest_available_period(
     df_ind: pd.DataFrame,
     ticker: str,
-    company_name: str,
-    accent_color: str,
-    is_holding: bool,
-    weight_pct: float,
-) -> None:
-    """Render one company overview card using Streamlit-native containers and columns."""
-    badge_text = (
-        f"Portfolio Holding ({weight_pct:.1f}%)" if is_holding else "Industry Peer"
-    )
-    badge_bg = accent_color if is_holding else "#E2E8F0"
-    badge_fg = "#FFFFFF" if is_holding else "#334155"
-
-    safe_ticker = html.escape(ticker)
-    safe_name = html.escape(company_name)
-    safe_badge = html.escape(badge_text)
-
-    with st.container(border=True):
-        header_html = (
-            f'<div style="border-top:4px solid {accent_color};margin:-16px -16px 10px -16px;'
-            f'padding:12px 14px 0 14px;border-radius:8px 8px 0 0;">'
-            f'<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">'
-            f'<span style="font-size:20px;font-weight:800;color:{accent_color};letter-spacing:0.2px;">{safe_ticker}</span>'
-            f'<span style="background-color:{badge_bg};color:{badge_fg};padding:2px 8px;border-radius:12px;'
-            f'font-size:11px;font-weight:600;white-space:nowrap;">{safe_badge}</span>'
-            f'</div>'
-            f'<div style="font-size:13px;font-weight:500;color:#475569;margin-top:2px;">{safe_name}</div>'
-            f'<div style="font-size:11px;color:#64748B;margin:3px 0 2px 0;">'
-            f'Reporting Period: <b>9M/2026 (Q1–Q3 Cumulative)</b></div>'
-            f'</div>'
-        )
-        st.markdown(header_html, unsafe_allow_html=True)
-
-        for row_specs in (OVERVIEW_KPI_SPECS[:3], OVERVIEW_KPI_SPECS[3:]):
-            kpi_cols = st.columns(3, gap="small")
-            for col_idx, spec in enumerate(row_specs):
-                raw_val = _get_val(df_ind, spec["excel_label"], ticker, "9M/2026")
-                display_val = _format_overview_kpi_value(raw_val, spec["unit"])
-                exact_note = (
-                    f"Exact: {raw_val:,.2f}" if pd.notna(raw_val) else "Missing value"
-                )
-                tooltip_attr = html.escape(f"{spec['full_tooltip']} — {exact_note}")
-                label_html = html.escape(spec["short_label"])
-                unit_html = html.escape(spec["unit"])
-                val_html = html.escape(display_val)
-
-                tile_html = (
-                    f'<div title="{tooltip_attr}" style="background:#F8FAFC;border:1px solid #E2E8F0;'
-                    f'border-radius:8px;padding:7px 6px;margin-bottom:4px;">'
-                    f'<div style="font-size:12px;font-weight:600;color:#334155;line-height:1.2;'
-                    f'min-height:2.4em;">{label_html}</div>'
-                    f'<div style="font-size:19px;font-weight:700;color:#0F172A;line-height:1.2;'
-                    f'margin:3px 0 1px 0;white-space:nowrap;font-variant-numeric:tabular-nums;">{val_html}</div>'
-                    f'<div style="font-size:11px;font-weight:500;color:#64748B;line-height:1.1;">{unit_html}</div>'
-                    f'</div>'
-                )
-                with kpi_cols[col_idx]:
-                    st.markdown(tile_html, unsafe_allow_html=True)
-
-
-def _prepare_profitability_trend_df(
-    df_ind: pd.DataFrame,
-    metric_label: str,
-    tickers: List[str],
-) -> pd.DataFrame:
-    """Build and validate a tidy long-form DataFrame (Ticker, Period, Value) for line plotting."""
-    sub = df_ind[df_ind["Metric"] == metric_label].copy()
-    ordered_tickers = [str(t) for t in tickers]
-    records: List[Dict[str, Any]] = []
-
-    for t in ordered_tickers:
-        row_t = sub[sub["Ticker"].astype(str) == t]
-        for p in PERIOD_CATEGORIES:
-            raw_val = (
-                row_t.iloc[0][p]
-                if (not row_t.empty and p in row_t.columns)
-                else np.nan
-            )
-            num_val = pd.to_numeric(raw_val, errors="coerce")
-            records.append(
-                {
-                    "Ticker": t,
-                    "Period": str(p),
-                    "Value": float(num_val) if pd.notna(num_val) else np.nan,
-                }
-            )
-
-    df_plot = pd.DataFrame(records)
-    df_plot["Ticker"] = pd.Categorical(
-        df_plot["Ticker"], categories=ordered_tickers, ordered=True
-    )
-    df_plot["Period"] = pd.Categorical(
-        df_plot["Period"], categories=PERIOD_CATEGORIES, ordered=True
-    )
-    df_plot = df_plot.sort_values(["Ticker", "Period"]).reset_index(drop=True)
-    return df_plot
-
-
-def _make_period_bar_chart(
-    df_ind: pd.DataFrame,
-    metric_label: str,
-    unit: str,
-    tickers: List[str],
-    colors: Dict[str, str],
-    period: str,
-    chart_title: str,
-) -> go.Figure:
-    """Build a single-period 3-company comparison bar chart with categorical X-axis."""
-    ordered_tickers = [str(t) for t in tickers]
-    vals = [_get_val(df_ind, metric_label, t, period) for t in ordered_tickers]
-    y_clean = [float(v) if pd.notna(v) else None for v in vals]
-    text_labels = [_fmt_metric_val(v, unit, pct_decimals=1) for v in vals]
-
-    fig = go.Figure(
-        data=[
-            go.Bar(
-                x=ordered_tickers,
-                y=y_clean,
-                marker_color=[colors[t] for t in ordered_tickers],
-                text=text_labels,
-                textposition="outside",
-                cliponaxis=False,
-                hovertemplate=(
-                    "<b>%{x}</b><br>"
-                    f"{metric_label} ({period}): "
-                    "%{text}<extra></extra>"
-                ),
-            )
-        ]
-    )
-    finite_vals = [v for v in vals if pd.notna(v)]
-    y_max = max(finite_vals) * 1.22 if finite_vals and max(finite_vals) > 0 else None
-
-    fig.update_xaxes(
-        type="category",
-        categoryorder="array",
-        categoryarray=ordered_tickers,
-        title_text=None,
-    )
-    fig.update_yaxes(
-        title_text=unit,
-        range=[0, y_max] if y_max else None,
-        gridcolor="rgba(148,163,184,0.2)",
-    )
-    fig.update_layout(
-        title=dict(text=chart_title, font=dict(size=14)),
-        margin=dict(l=16, r=16, t=46, b=24),
-        height=305,
-        showlegend=False,
-        plot_bgcolor="rgba(0,0,0,0)",
-        paper_bgcolor="rgba(0,0,0,0)",
-    )
-    return fig
-
-
-def _make_trend_line_chart(
-    df_ind: pd.DataFrame,
-    metric_label: str,
-    unit: str,
-    tickers: List[str],
-    colors: Dict[str, str],
-    chart_title: str,
-) -> go.Figure:
-    """Build a 2021–9M/2026 profitability line chart with explicit categorical X-axis."""
-    ordered_tickers = [str(t) for t in tickers]
-    df_plot = _prepare_profitability_trend_df(df_ind, metric_label, ordered_tickers)
-
-    fig = go.Figure()
-    for t in ordered_tickers:
-        sub_t = df_plot[df_plot["Ticker"] == t].sort_values("Period")
-        x_periods = [str(p) for p in sub_t["Period"].tolist()]
-        y_values = [
-            float(v) if pd.notna(v) else None for v in sub_t["Value"].tolist()
-        ]
-
-        fig.add_trace(
-            go.Scatter(
-                x=x_periods,
-                y=y_values,
-                mode="lines+markers",
-                name=t,
-                connectgaps=False,
-                line=dict(color=colors[t], width=2.6),
-                marker=dict(size=8, color=colors[t]),
-                hovertemplate=(
-                    f"<b>{t}</b><br>"
-                    "Reporting Period: %{x}<br>"
-                    f"{metric_label}: %{{y:.2f}}%<extra></extra>"
-                ),
-            )
-        )
-
-    fig.update_xaxes(
-        type="category",
-        categoryorder="array",
-        categoryarray=PERIOD_CATEGORIES,
-        tickmode="array",
-        tickvals=PERIOD_CATEGORIES,
-        ticktext=PERIOD_CATEGORIES,
-        title_text=None,
-    )
-    fig.update_yaxes(
-        title_text=unit,
-        ticksuffix="%",
-        gridcolor="rgba(148,163,184,0.2)",
-    )
-    fig.update_layout(
-        title=dict(text=chart_title, font=dict(size=14), x=0.0, xanchor="left"),
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="right",
-            x=1.0,
-        ),
-        margin=dict(l=20, r=20, t=58, b=28),
-        height=325,
-        plot_bgcolor="rgba(0,0,0,0)",
-        paper_bgcolor="rgba(0,0,0,0)",
-    )
-    return fig
-
-
-def _build_formatted_slice_table(
-    df_ind: pd.DataFrame,
-    metrics: List[str],
-    tickers: List[str],
-    period: str,
-) -> pd.DataFrame:
-    """Create a cleanly formatted comparison table for a subset of metrics in one period."""
-    rows = []
-    for m in metrics:
-        sub = df_ind[df_ind["Metric"] == m]
-        if sub.empty:
-            continue
-        unit = sub.iloc[0]["Unit"]
-        row_dict: Dict[str, Any] = {"Indicator": m, "Unit": unit}
-        for t in tickers:
-            val = _get_val(df_ind, m, t, period)
-            row_dict[t] = _fmt_metric_val(val, unit, pct_decimals=1)
-        rows.append(row_dict)
-    return pd.DataFrame(rows)
-
-
-def _generate_industry_insights(
-    industry_name: str,
-    df_ind: pd.DataFrame,
-    tickers: List[str],
-    company_names: Dict[str, str],
-) -> Dict[str, Any]:
-    """Generate objective, data-grounded analytical insights strictly from Excel numbers."""
-    rev_9m = {t: _get_val(df_ind, "Net Revenue", t, "9M/2026") for t in tickers}
-    npat_9m = {t: _get_val(df_ind, "Net Profit After Tax", t, "9M/2026") for t in tickers}
-    assets_9m = {t: _get_val(df_ind, "Total Assets", t, "9M/2026") for t in tickers}
-    rev_25 = {t: _get_val(df_ind, "Net Revenue", t, "2025") for t in tickers}
-    rev_21 = {t: _get_val(df_ind, "Net Revenue", t, "2021") for t in tickers}
-
-    rev_leader = max(tickers, key=lambda t: rev_9m[t])
-    npat_leader = max(tickers, key=lambda t: npat_9m[t])
-    asset_leader = max(tickers, key=lambda t: assets_9m[t])
-
-    gpm_9m = {t: _get_val(df_ind, "Gross Profit Margin (GPM, %)", t, "9M/2026") for t in tickers}
-    npm_9m = {t: _get_val(df_ind, "Net Profit Margin (NPM, %)", t, "9M/2026") for t in tickers}
-    roae_9m = {t: _get_val(df_ind, "Return on Average Equity (ROAE, %)", t, "9M/2026") for t in tickers}
-    roaa_9m = {t: _get_val(df_ind, "Return on Average Assets (ROAA, %)", t, "9M/2026") for t in tickers}
-
-    gpm_leader = max(tickers, key=lambda t: gpm_9m[t])
-    npm_leader = max(tickers, key=lambda t: npm_9m[t])
-    roae_leader = max(tickers, key=lambda t: roae_9m[t])
-    roaa_leader = max(tickers, key=lambda t: roaa_9m[t])
-
-    cr_9m = {t: _get_val(df_ind, "Current Ratio (CR, x)", t, "9M/2026") for t in tickers}
-    da_9m = {t: _get_val(df_ind, "Debt-to-Total Assets Ratio (D/A, %)", t, "9M/2026") for t in tickers}
-    de_9m = {t: _get_val(df_ind, "Debt-to-Equity Ratio (D/E, %)", t, "9M/2026") for t in tickers}
-    icr_9m = {t: _get_val(df_ind, "Interest Coverage Ratio (ICR, x)", t, "9M/2026") for t in tickers}
-
-    cr_leader = max(tickers, key=lambda t: cr_9m[t])
-    da_lowest = min(tickers, key=lambda t: da_9m[t])
-    de_lowest = min(tickers, key=lambda t: de_9m[t])
-
-    pe_9m = {t: _get_val(df_ind, "Price-to-Earnings Ratio (P/E, x)", t, "9M/2026") for t in tickers}
-    pb_9m = {t: _get_val(df_ind, "Price-to-Book Value Ratio (P/B, x)", t, "9M/2026") for t in tickers}
-    eps_9m = {t: _get_val(df_ind, "Earnings per Share (EPS, VND)", t, "9M/2026") for t in tickers}
-    bvps_9m = {t: _get_val(df_ind, "Book Value per Share (BVPS, VND)", t, "9M/2026") for t in tickers}
-
-    pe_low = min(tickers, key=lambda t: pe_9m[t])
-    pe_high = max(tickers, key=lambda t: pe_9m[t])
-    pb_low = min(tickers, key=lambda t: pb_9m[t])
-    pb_high = max(tickers, key=lambda t: pb_9m[t])
-
-    rev_growth_21_25 = {
-        t: ((rev_25[t] - rev_21[t]) / rev_21[t] * 100.0) if rev_21[t] else np.nan
-        for t in tickers
-    }
-    fastest_rev_21_25 = max(tickers, key=lambda t: rev_growth_21_25[t])
-
-    validation_flags: List[str] = []
-    for _, row in df_ind.iterrows():
-        t = row["Ticker"]
-        m = row["Metric"]
-        u = row["Unit"]
-        for p in PERIOD_CATEGORIES:
-            val = row[p]
-            if pd.isna(val):
-                validation_flags.append(f"**{t} – {m} ({p})**: Missing value (`NaN`).")
-            elif val == 0:
-                validation_flags.append(
-                    f"**{t} – {m} ({p})**: Reported as `0` (verify whether zero interest expense or zero debt balance applies)."
-                )
-            elif u == "x" and val >= 1000:
-                validation_flags.append(
-                    f"**{t} – {m} ({p})**: Extreme multiple (`{val:,.2f}x`), typically caused by minimal denominator (e.g., negligible interest expense)."
-                )
-            elif "P/E" in m and val >= 100:
-                validation_flags.append(
-                    f"**{t} – {m} ({p})**: Elevated P/E (`{val:,.2f}x`), reflecting depressed trailing earnings in that period."
-                )
-
-    bullets = [
-        (
-            f"**Scale vs. Efficiency ({industry_name}):** **{rev_leader}** ({company_names[rev_leader]}) leads on top-line and bottom-line scale in 9M/2026 "
-            f"(Net Revenue: **{rev_9m[rev_leader]:,.0f} VND bn**; NPAT: **{npat_9m[npat_leader]:,.0f} VND bn**; Total Assets: **{assets_9m[asset_leader]:,.0f} VND bn**). "
-            f"However, scale does not automatically translate into the highest capital efficiency: **{gpm_leader}** leads Gross Profit Margin (**{gpm_9m[gpm_leader]:.1f}%**), "
-            f"**{npm_leader}** leads Net Profit Margin (**{npm_9m[npm_leader]:.1f}%**), and **{roae_leader}** leads ROAE (**{roae_9m[roae_leader]:.1f}%**) and ROAA (**{roaa_9m[roaa_leader]:.1f}%**) in 9M/2026."
-        ),
-        (
-            f"**Liquidity Position:** **{cr_leader}** maintains the highest short-term liquidity buffer in 9M/2026 with a Current Ratio of **{cr_9m[cr_leader]:.2f}x**, "
-            f"compared with "
-            + ", ".join(f"**{t}** ({cr_9m[t]:.2f}x)" for t in tickers if t != cr_leader)
-            + "."
-        ),
-        (
-            f"**Debt Structure & Solvency:** **{da_lowest}** exhibits the lowest Debt-to-Total Assets ratio in 9M/2026 (**{da_9m[da_lowest]:.1f}%**), while **{de_lowest}** carries the lowest Debt-to-Equity ratio (**{de_9m[de_lowest]:.1f}%**). "
-            f"Across the peer group in 9M/2026, D/E ranges from **{min(de_9m.values()):.1f}%** to **{max(de_9m.values()):.1f}%**, and ICR stands at "
-            + ", ".join(f"**{t}**: {icr_9m[t]:,.2f}x" for t in tickers)
-            + "."
-        ),
-        (
-            f"**Market Valuation & Per-Share Metrics (9M/2026):** Trailing P/E multiples span from **{pe_low}** (**{pe_9m[pe_low]:.2f}x**) to **{pe_high}** (**{pe_9m[pe_high]:.2f}x**), "
-            f"while P/B multiples range from **{pb_low}** (**{pb_9m[pb_low]:.2f}x**) to **{pb_high}** (**{pb_9m[pb_high]:.2f}x**). "
-            f"Trailing 4-quarter EPS is highest at **{max(tickers, key=lambda t: eps_9m[t])}** (**{max(eps_9m.values()):,.0f} VND**), and BVPS is highest at **{max(tickers, key=lambda t: bvps_9m[t])}** (**{max(bvps_9m.values()):,.0f} VND**)."
-        ),
-        (
-            f"**Multi-Year Trajectory (FY 2021 – FY 2025 & 9M/2026):** Over the full-year 2021–2025 window, **{fastest_rev_21_25}** recorded the largest cumulative Net Revenue expansion "
-            f"(**{rev_growth_21_25[fastest_rev_21_25]:+.1f}%**, from {rev_21[fastest_rev_21_25]:,.0f} to {rev_25[fastest_rev_21_25]:,.0f} VND bn). "
-            f"Note that 9M/2026 figures reflect three quarters (Q1–Q3/2026) and are kept unannualized for direct comparison."
-        ),
-    ]
-
-    return {
-        "bullets": bullets,
-        "validation_flags": validation_flags,
-    }
+    periods: List[str],
+) -> str:
+    """Return the latest reporting period with non-null data for the given ticker."""
+    sub = df_ind[df_ind["Ticker"] == ticker]
+    for p in reversed(periods):
+        if p in sub.columns and sub[p].notna().any():
+            return p
+    return periods[-1] if periods else "N/A"
 
 
 def render_page() -> None:
     """Render Section 02 – Market & Company Analysis."""
-    dataset = load_industry_comparison()
-    source_file = dataset["source_file"]
+    _inject_sec02_styles()
 
-    st.title("Section 02 – Market & Company Analysis")
-    st.caption(
-        f"Source: `{source_file}` | Interactive cross-company peer benchmarking across 3 industries "
-        f"(FY 2021–2025 full-year figures and unannualized 9M/2026 Q1–Q3 figures)."
+    try:
+        ind_bundle = load_industry_comparison()
+    except Exception as exc:
+        st.error(
+            "Unable to load industry comparison data from 'Step 3.1 Main comparison.xlsx'."
+        )
+        st.exception(exc)
+        return
+
+    periods: List[str] = list(ind_bundle.get("periods", INDUSTRY_REPORTING_PERIODS))
+    industries: List[str] = list(
+        ind_bundle.get("industries", list(INDUSTRY_COMPANIES.keys()))
+    )
+    by_industry: Dict[str, pd.DataFrame] = ind_bundle["by_industry"]
+    sheet_meta: Dict[str, Dict[str, str]] = ind_bundle.get("sheet_meta", {})
+    source_file: str = ind_bundle.get("source_file", "Step 3.1 Main comparison.xlsx")
+
+    # Header Banner
+    st.markdown(
+        '<div class="sec02-header">'
+        '<div>'
+        '<div class="sec02-title">SECTION 02 – MARKET &amp; COMPANY ANALYSIS</div>'
+        '<div class="sec02-sub">Sector Benchmarking &amp; Peer Fundamental Comparison (2021 – 9M/2026)</div>'
+        '</div>'
+        '<div style="display:flex;flex-wrap:wrap;gap:7px;">'
+        '<span class="sec02-pill">3 Industries &bull; 9 Companies</span>'
+        f'<span class="sec02-pill">Source: {html.escape(source_file)}</span>'
+        '</div>'
+        '</div>',
+        unsafe_allow_html=True,
     )
 
-    # -------------------------------------------------------------------------
-    # Industry Selection Control (3 highlighted buttons; default = Healthcare)
-    # -------------------------------------------------------------------------
-    if "s02_selected_industry" not in st.session_state:
-        st.session_state["s02_selected_industry"] = INDUSTRY_ORDER[0]
-
-    btn_cols = st.columns(3)
-    for idx, industry_name in enumerate(INDUSTRY_ORDER):
-        cfg = INDUSTRY_COMPANIES[industry_name]
-        tickers_str = " · ".join(cfg["tickers"])
-        is_selected = st.session_state["s02_selected_industry"] == industry_name
-        btn_label = f"{'✓ ' if is_selected else ''}{industry_name} ({tickers_str})"
-        with btn_cols[idx]:
-            if st.button(
-                btn_label,
-                key=f"s02_ind_btn_{idx}",
-                type="primary" if is_selected else "secondary",
-                use_container_width=True,
-            ):
-                st.session_state["s02_selected_industry"] = industry_name
-                st.rerun()
-
-    selected_industry: str = st.session_state["s02_selected_industry"]
-    ind_cfg = INDUSTRY_COMPANIES[selected_industry]
-    tickers: List[str] = ind_cfg["tickers"]
-    company_names: Dict[str, str] = ind_cfg["company_names"]
-    colors: Dict[str, str] = ind_cfg["colors"]
-    holding_ticker: str = ind_cfg["portfolio_holding"]
-    df_ind: pd.DataFrame = dataset["by_industry"][selected_industry]
-    sheet_meta: Dict[str, str] = dataset["sheet_meta"][selected_industry]
-
-    st.divider()
-
-    # -------------------------------------------------------------------------
-    # Section A – Industry Overview
-    # -------------------------------------------------------------------------
-    st.subheader(f"Section A – Industry Overview: {selected_industry}")
-    st.caption(
-        f"Worksheet: `{sheet_meta['sheet']}` | Companies: **{', '.join(tickers)}** | "
-        "Latest Reporting Period: **9M/2026 (Q1–Q3/2026 Cumulative, Unannualized)** — "
-        "Units: Revenue & NPAT in **VND bn**; GPM, NPM & ROAE in **%**; Current Ratio in **x**."
+    # A. Industry Selection & D. Reporting Period Selection
+    st.markdown(
+        '<div class="sec02-section-label">A. Industry &amp; Reporting Period Selection</div>',
+        unsafe_allow_html=True,
     )
+
+    ctrl_col1, ctrl_col2 = st.columns([2.2, 1.0], gap="medium")
+    with ctrl_col1:
+        selected_industry = st.radio(
+            "Select Industry Sector",
+            options=industries,
+            index=0,
+            horizontal=True,
+            key="sec02_selected_industry",
+        )
+    with ctrl_col2:
+        default_period_idx = (
+            periods.index("2025") if "2025" in periods else len(periods) - 1
+        )
+        selected_period = st.selectbox(
+            "Select Reporting Period",
+            options=periods,
+            index=default_period_idx,
+            key="sec02_selected_period",
+        )
+
+    if selected_period == "9M/2026":
+        st.markdown(
+            '<div class="period-note-banner">'
+            '<strong>Reporting Period Notice (9M/2026):</strong> Values shown for <strong>9M/2026</strong> '
+            'represent 9-month cumulative figures as reported in the source workbook and are '
+            '<strong>not annualized</strong>. Missing figures are displayed as <strong>N/A</strong>.'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.caption(
+            f"Displaying full-year {selected_period} data for {selected_industry} "
+            f"(Worksheet: {INDUSTRY_COMPANIES[selected_industry]['sheet']}). Missing figures display as N/A."
+        )
+
+    cfg = INDUSTRY_COMPANIES[selected_industry]
+    tickers: List[str] = list(cfg["tickers"])
+    company_names: Dict[str, str] = cfg["company_names"]
+    colors: Dict[str, str] = cfg["colors"]
+    holding_ticker: str = cfg["portfolio_holding"]
+
+    # Strictly filter to ONLY the three companies belonging to the selected industry
+    df_ind = by_industry[selected_industry].copy()
+    df_ind = df_ind[df_ind["Ticker"].isin(tickers)].copy()
+
+    # B. Company Overview Cards
+    st.markdown(
+        '<div class="sec02-section-label">B. Company Overview Cards</div>',
+        unsafe_allow_html=True,
+    )
+
+    card_metrics = [
+        ("Net Revenue", "VND bn"),
+        ("Net Profit After Tax", "VND bn"),
+        ("Net Profit Margin (NPM, %)", "%"),
+        ("Return on Average Equity (ROAE, %)", "%"),
+        ("Price-to-Earnings Ratio (P/E, x)", "x"),
+    ]
 
     card_cols = st.columns(3, gap="medium")
-    for idx, ticker in enumerate(tickers):
-        with card_cols[idx]:
-            is_holding = ticker == holding_ticker
-            weight_pct = APPROVED_WEIGHTS.get(ticker, 0.0) * 100.0
-            _render_company_overview_card(
-                df_ind=df_ind,
-                ticker=ticker,
-                company_name=company_names[ticker],
-                accent_color=colors[ticker],
-                is_holding=is_holding,
-                weight_pct=weight_pct,
-            )
-
-    st.divider()
-
-    # -------------------------------------------------------------------------
-    # Section B – Financial Performance Comparison
-    # -------------------------------------------------------------------------
-    st.subheader("Section B – Financial Performance Comparison (VND billion)")
-    perf_ctrl_col1, perf_ctrl_col2 = st.columns([1.4, 2.6])
-    with perf_ctrl_col1:
-        perf_period = st.selectbox(
-            "Select Reporting Period (Financial Scale)",
-            options=PERIOD_CATEGORIES,
-            index=len(PERIOD_CATEGORIES) - 1,
-            key="s02_perf_period",
-        )
-    with perf_ctrl_col2:
-        st.info(
-            f"Showing **{PERIOD_DISPLAY_LABELS[perf_period]}** in **VND billion**. "
-            + (
-                "9M/2026 reflects cumulative Q1–Q3/2026 performance and is not annualized."
-                if perf_period == "9M/2026"
-                else "Full-year audited/reported financial figures."
-            )
+    for col, t in zip(card_cols, tickers):
+        is_holding = t == holding_ticker
+        badge_cls = "badge-holding" if is_holding else "badge-peer"
+        badge_txt = "Portfolio Holding" if is_holding else "Industry Peer"
+        t_color = colors.get(t, "#1B4F72")
+        clean_name = _clean_company_name(company_names.get(t, t))
+        latest_p = _latest_available_period(df_ind, t, periods)
+        latest_p_label = (
+            f"{latest_p} (9M Cumulative)" if latest_p == "9M/2026" else latest_p
         )
 
-    perf_metrics = [
-        ("Net Revenue", f"1. Net Revenue ({perf_period})"),
-        ("Gross Profit", f"2. Gross Profit ({perf_period})"),
-        ("Net Profit After Tax", f"3. Net Profit After Tax ({perf_period})"),
-        ("Total Assets", f"4. Total Assets ({perf_period})"),
-    ]
-    b_row1 = st.columns(2)
-    b_row2 = st.columns(2)
-    b_grid = [b_row1[0], b_row1[1], b_row2[0], b_row2[1]]
-    for idx, (m_name, c_title) in enumerate(perf_metrics):
-        with b_grid[idx]:
-            fig_b = _make_period_bar_chart(
-                df_ind=df_ind,
-                metric_label=m_name,
-                unit="VND bn",
-                tickers=tickers,
-                colors=colors,
-                period=perf_period,
-                chart_title=c_title,
+        kv_rows_html: List[str] = []
+        for m_label, m_unit in card_metrics:
+            raw_v = _get_metric_val(df_ind, m_label, t, selected_period)
+            fmt_v = format_industry_metric_value(raw_v, m_unit)
+            short_label = m_label.split(" (")[0]
+            kv_rows_html.append(
+                '<div class="comp-kv">'
+                f'<span class="comp-kv-label">{html.escape(short_label)} ({html.escape(selected_period)})</span>'
+                f'<span class="comp-kv-val">{html.escape(fmt_v)}</span>'
+                '</div>'
             )
-            st.plotly_chart(fig_b, use_container_width=True)
 
-    st.divider()
+        card_html = (
+            f'<div class="comp-card" style="border-top:4px solid {t_color};">'
+            '<div class="comp-card-top">'
+            f'<span class="comp-ticker" style="color:{t_color};">{html.escape(t)}</span>'
+            f'<span class="{badge_cls}">{html.escape(badge_txt)}</span>'
+            '</div>'
+            f'<div class="comp-name">{html.escape(clean_name)}</div>'
+            f'<div class="comp-meta">{html.escape(selected_industry)} &bull; Latest Data: <strong>{html.escape(latest_p_label)}</strong></div>'
+            f'{"".join(kv_rows_html)}'
+            '</div>'
+        )
+        with col:
+            st.markdown(card_html, unsafe_allow_html=True)
 
-    # -------------------------------------------------------------------------
-    # Section C – Profitability Analysis (2021 – 9M/2026)
-    # -------------------------------------------------------------------------
-    st.subheader("Section C – Profitability Analysis (2021 – 9M/2026)")
-    st.caption(
-        "Multi-year profitability trajectory across FY 2021–2025 and 9M/2026 (Q1–Q3, Unannualized). "
-        "Note: ROAE and ROAA in 9M/2026 reflect 9-month unannualized return ratios as reported in Excel."
+    st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
+
+    # C & E. Financial Comparison Table (All 5 Indicator Groups)
+    st.markdown(
+        '<div class="sec02-section-label">C. Financial Indicators &amp; Peer Comparison Table</div>',
+        unsafe_allow_html=True,
     )
 
-    prof_metrics = [
-        ("Gross Profit Margin (GPM, %)", "Gross Profit Margin (GPM, %)"),
-        ("Net Profit Margin (NPM, %)", "Net Profit Margin (NPM, %)"),
-        ("Return on Average Equity (ROAE, %)", "Return on Average Equity (ROAE, %)"),
-        ("Return on Average Assets (ROAA, %)", "Return on Average Assets (ROAA, %)"),
-    ]
-    c_row1 = st.columns(2)
-    c_row2 = st.columns(2)
-    c_grid = [c_row1[0], c_row1[1], c_row2[0], c_row2[1]]
-    for idx, (m_name, c_title) in enumerate(prof_metrics):
-        with c_grid[idx]:
-            fig_c = _make_trend_line_chart(
-                df_ind=df_ind,
-                metric_label=m_name,
-                unit="%",
-                tickers=tickers,
-                colors=colors,
-                chart_title=c_title,
-            )
-            st.plotly_chart(fig_c, use_container_width=True)
+    all_groups = list(dict.fromkeys(item["group"] for item in INDUSTRY_METRIC_CATALOG))
+    selected_groups = st.multiselect(
+        "Filter Indicator Groups",
+        options=all_groups,
+        default=all_groups,
+        key="sec02_indicator_groups",
+    )
 
-    prof_table_rows = []
-    for m_name, _ in prof_metrics:
-        for t in tickers:
-            r_obj: Dict[str, Any] = {"Profitability Ratio": m_name, "Company": t}
-            for p in PERIOD_CATEGORIES:
-                r_obj[p] = _fmt_metric_val(
-                    _get_val(df_ind, m_name, t, p), "%", pct_decimals=1
+    if not selected_groups:
+        st.info("Select at least one indicator group above to view the comparison table.")
+    else:
+        table_records: List[Dict[str, str]] = []
+        for item in INDUSTRY_METRIC_CATALOG:
+            if item["group"] not in selected_groups:
+                continue
+            m_label = item["label"]
+            m_unit = item["unit"]
+            row_dict: Dict[str, str] = {
+                "Indicator Group": item["group"],
+                "Financial Metric": m_label,
+                "Unit": m_unit,
+            }
+            for t in tickers:
+                role_tag = "Holding" if t == holding_ticker else "Peer"
+                col_header = (
+                    f"{t} ({_clean_company_name(company_names[t])} – {role_tag})"
                 )
-            prof_table_rows.append(r_obj)
-    st.dataframe(
-        pd.DataFrame(prof_table_rows),
-        use_container_width=True,
-        hide_index=True,
+                raw_v = _get_metric_val(df_ind, m_label, t, selected_period)
+                row_dict[col_header] = format_industry_metric_value(raw_v, m_unit)
+            table_records.append(row_dict)
+
+        df_display_table = pd.DataFrame(table_records)
+        st.dataframe(
+            df_display_table,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    meta_info = sheet_meta.get(selected_industry, {})
+    if meta_info.get("note"):
+        st.caption(f"Workbook note ({meta_info.get('sheet', '')}): {meta_info['note']}")
+
+    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+
+    # E. Comparison Charts
+    st.markdown(
+        '<div class="sec02-section-label">E. Visual Peer Comparison Charts</div>',
+        unsafe_allow_html=True,
     )
 
-    st.divider()
-
-    # -------------------------------------------------------------------------
-    # Section D – Liquidity & Solvency Analysis
-    # -------------------------------------------------------------------------
-    st.subheader("Section D – Liquidity & Solvency Analysis")
-    solv_ctrl1, solv_ctrl2 = st.columns([1.4, 2.6])
-    with solv_ctrl1:
-        solv_period = st.selectbox(
-            "Select Reporting Period (Liquidity & Solvency)",
-            options=PERIOD_CATEGORIES,
-            index=len(PERIOD_CATEGORIES) - 1,
-            key="s02_solv_period",
-        )
-    with solv_ctrl2:
-        st.caption(
-            "**Unit & Directionality Note:** Current Ratio (CR) and Interest Coverage Ratio (ICR) are "
-            "measured in **multiples (x)**, whereas Debt-to-Total Assets (D/A) and Debt-to-Equity (D/E) are "
-            "measured in **percentages (%)**. Higher CR and ICR indicate stronger short-term liquidity and "
-            "interest-servicing capacity (though very high CR may also reflect conservative working-capital deployment), "
-            "whereas **lower D/A and D/E** indicate lower financial leverage and a more conservative balance sheet."
-        )
-
-    d_row1 = st.columns(2)
-    with d_row1[0]:
-        st.plotly_chart(
-            _make_period_bar_chart(
-                df_ind=df_ind,
-                metric_label="Current Ratio (CR, x)",
-                unit="x",
-                tickers=tickers,
-                colors=colors,
-                period=solv_period,
-                chart_title=f"Current Ratio (CR, x) – {solv_period}",
-            ),
-            use_container_width=True,
-        )
-    with d_row1[1]:
-        icr_vals = [_get_val(df_ind, "Interest Coverage Ratio (ICR, x)", t, solv_period) for t in tickers]
-        pos_icr = [v for v in icr_vals if pd.notna(v) and v > 0]
-        use_log_icr = len(pos_icr) >= 2 and (max(pos_icr) / min(pos_icr) > 50)
-        fig_icr = _make_period_bar_chart(
-            df_ind=df_ind,
-            metric_label="Interest Coverage Ratio (ICR, x)",
-            unit="x",
-            tickers=tickers,
-            colors=colors,
-            period=solv_period,
-            chart_title=(
-                f"Interest Coverage Ratio (ICR, x) – {solv_period}"
-                + (" [Log Scale]" if use_log_icr else "")
-            ),
-        )
-        if use_log_icr:
-            fig_icr.update_yaxes(type="log", range=None)
-        st.plotly_chart(fig_icr, use_container_width=True)
-
-    d_row2 = st.columns(2)
-    with d_row2[0]:
-        st.plotly_chart(
-            _make_period_bar_chart(
-                df_ind=df_ind,
-                metric_label="Debt-to-Total Assets Ratio (D/A, %)",
-                unit="%",
-                tickers=tickers,
-                colors=colors,
-                period=solv_period,
-                chart_title=f"Debt-to-Total Assets Ratio (D/A, %) – {solv_period}",
-            ),
-            use_container_width=True,
-        )
-    with d_row2[1]:
-        st.plotly_chart(
-            _make_period_bar_chart(
-                df_ind=df_ind,
-                metric_label="Debt-to-Equity Ratio (D/E, %)",
-                unit="%",
-                tickers=tickers,
-                colors=colors,
-                period=solv_period,
-                chart_title=f"Debt-to-Equity Ratio (D/E, %) – {solv_period}",
-            ),
-            use_container_width=True,
-        )
-
-    df_solv_tbl = _build_formatted_slice_table(
-        df_ind=df_ind,
-        metrics=[
-            "Current Ratio (CR, x)",
-            "Interest Coverage Ratio (ICR, x)",
-            "Debt-to-Total Assets Ratio (D/A, %)",
-            "Debt-to-Equity Ratio (D/E, %)",
-        ],
-        tickers=tickers,
-        period=solv_period,
+    chart_tab1, chart_tab2, chart_tab3, chart_tab4, chart_tab5 = st.tabs(
+        [
+            "1. Revenue & Net Profit",
+            "2. Profitability Ratios",
+            "3. Liquidity & Solvency",
+            "4. Valuation Ratios",
+            "5. Custom Metric Explorer",
+        ]
     )
-    st.dataframe(df_solv_tbl, use_container_width=True, hide_index=True)
 
-    st.divider()
-
-    # -------------------------------------------------------------------------
-    # Section E – Market Valuation & Per-Share Indicators
-    # -------------------------------------------------------------------------
-    st.subheader("Section E – Market Valuation & Per-Share Indicators")
-    val_ctrl1, val_ctrl2 = st.columns([1.4, 2.6])
-    with val_ctrl1:
-        val_period = st.selectbox(
-            "Select Reporting Period (Valuation & Per-Share)",
-            options=PERIOD_CATEGORIES,
-            index=len(PERIOD_CATEGORIES) - 1,
-            key="s02_val_period",
-        )
-    with val_ctrl2:
-        st.caption(
-            "**Valuation Interpretation Note:** P/E and P/B are expressed in **multiples (x)**, while EPS "
-            "(trailing 4 quarters) and BVPS are expressed in **VND/share**. A lower P/E or P/B multiple does "
-            "not automatically indicate undervaluation—multiples must be assessed alongside ROAE, earnings "
-            "growth consistency, and leverage risk."
-        )
-
-    e_row1 = st.columns(2)
-    with e_row1[0]:
-        st.plotly_chart(
-            _make_period_bar_chart(
-                df_ind=df_ind,
-                metric_label="Price-to-Earnings Ratio (P/E, x)",
-                unit="x",
-                tickers=tickers,
-                colors=colors,
-                period=val_period,
-                chart_title=f"Price-to-Earnings Ratio (P/E, x) – {val_period}",
+    # Tab 1: Revenue and Net Profit Comparison Charts
+    with chart_tab1:
+        fig_rev = make_subplots(
+            rows=1,
+            cols=2,
+            subplot_titles=(
+                f"Net Revenue ({selected_period}, VND bn)",
+                f"Net Profit After Tax ({selected_period}, VND bn)",
             ),
-            use_container_width=True,
+            horizontal_spacing=0.12,
         )
-    with e_row1[1]:
-        st.plotly_chart(
-            _make_period_bar_chart(
-                df_ind=df_ind,
-                metric_label="Price-to-Book Value Ratio (P/B, x)",
-                unit="x",
-                tickers=tickers,
-                colors=colors,
-                period=val_period,
-                chart_title=f"Price-to-Book Value Ratio (P/B, x) – {val_period}",
+        rev_vals = [
+            _get_metric_val(df_ind, "Net Revenue", t, selected_period) for t in tickers
+        ]
+        npat_vals = [
+            _get_metric_val(df_ind, "Net Profit After Tax", t, selected_period)
+            for t in tickers
+        ]
+        bar_colors = [colors[t] for t in tickers]
+        x_labels = [
+            f"{t}<br>({'Holding' if t == holding_ticker else 'Peer'})" for t in tickers
+        ]
+
+        fig_rev.add_trace(
+            go.Bar(
+                x=x_labels,
+                y=rev_vals,
+                marker_color=bar_colors,
+                text=[format_industry_metric_value(v, "VND bn") for v in rev_vals],
+                textposition="outside",
+                name="Net Revenue",
+                showlegend=False,
             ),
-            use_container_width=True,
+            row=1,
+            col=1,
         )
-
-    e_row2 = st.columns(2)
-    with e_row2[0]:
-        st.plotly_chart(
-            _make_period_bar_chart(
-                df_ind=df_ind,
-                metric_label="Earnings per Share (EPS, VND)",
-                unit="VND",
-                tickers=tickers,
-                colors=colors,
-                period=val_period,
-                chart_title=f"Earnings per Share (EPS, VND) – {val_period}",
+        fig_rev.add_trace(
+            go.Bar(
+                x=x_labels,
+                y=npat_vals,
+                marker_color=bar_colors,
+                text=[format_industry_metric_value(v, "VND bn") for v in npat_vals],
+                textposition="outside",
+                name="Net Profit After Tax",
+                showlegend=False,
             ),
-            use_container_width=True,
+            row=1,
+            col=2,
         )
-    with e_row2[1]:
-        st.plotly_chart(
-            _make_period_bar_chart(
-                df_ind=df_ind,
-                metric_label="Book Value per Share (BVPS, VND)",
-                unit="VND",
-                tickers=tickers,
-                colors=colors,
-                period=val_period,
-                chart_title=f"Book Value per Share (BVPS, VND) – {val_period}",
+        fig_rev.update_yaxes(title_text="VND billion", row=1, col=1)
+        fig_rev.update_yaxes(title_text="VND billion", row=1, col=2)
+        fig_rev.update_layout(
+            height=390,
+            margin=dict(t=45, b=30, l=45, r=25),
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_rev, use_container_width=True)
+
+        fig_rev_ts = make_subplots(
+            rows=1,
+            cols=2,
+            subplot_titles=(
+                "Net Revenue Trajectory (2021 – 9M/2026*)",
+                "Net Profit After Tax Trajectory (2021 – 9M/2026*)",
             ),
-            use_container_width=True,
+            horizontal_spacing=0.12,
         )
-
-    df_val_tbl = _build_formatted_slice_table(
-        df_ind=df_ind,
-        metrics=[
-            "Price-to-Earnings Ratio (P/E, x)",
-            "Price-to-Book Value Ratio (P/B, x)",
-            "Earnings per Share (EPS, VND)",
-            "Book Value per Share (BVPS, VND)",
-        ],
-        tickers=tickers,
-        period=val_period,
-    )
-    st.dataframe(df_val_tbl, use_container_width=True, hide_index=True)
-
-    st.divider()
-
-    # -------------------------------------------------------------------------
-    # Section F – Detailed Financial Comparison Table (All 18 Indicators)
-    # -------------------------------------------------------------------------
-    st.subheader("Section F – Detailed Financial Comparison Table (All 18 Indicators)")
-    f_ctrl1, f_ctrl2 = st.columns([1.4, 2.6])
-    with f_ctrl1:
-        detail_period = st.selectbox(
-            "Select Reporting Period (Full 18-Metric Matrix)",
-            options=PERIOD_CATEGORIES,
-            index=len(PERIOD_CATEGORIES) - 1,
-            key="s02_detail_period",
-        )
-    with f_ctrl2:
-        st.caption(
-            f"Showing all 18 indicators across 5 categories for **{PERIOD_DISPLAY_LABELS[detail_period]}**. "
-            "Green cell shading highlights the strongest peer value only where directionally unambiguous "
-            "(higher revenue/profit/margins/ROAE/ROAA/CR/ICR/EPS/BVPS; lower D/A and D/E). Balance sheet "
-            "totals and valuation multiples (P/E, P/B) are left unshaded because higher or lower values are "
-            "not automatically superior."
-        )
-
-    raw_rows = []
-    disp_rows = []
-    for item in INDUSTRY_METRIC_CATALOG:
-        m_label = item["label"]
-        grp = item["group"]
-        unit = item["unit"]
-        direction = item["direction"]
-
-        num_vals = {t: _get_val(df_ind, m_label, t, detail_period) for t in tickers}
-        valid_nums = {t: v for t, v in num_vals.items() if pd.notna(v)}
-
-        winner_ticker = ""
-        if valid_nums and direction in {"higher", "lower"}:
-            if direction == "higher":
-                best_val = max(valid_nums.values())
-            else:
-                best_val = min(valid_nums.values())
-            winners = [
-                t
-                for t, v in valid_nums.items()
-                if np.isclose(v, best_val, rtol=1e-9, atol=1e-9)
-            ]
-            if len(winners) == 1:
-                winner_ticker = winners[0]
-
-        d_row: Dict[str, Any] = {
-            "Category": grp,
-            "Financial Indicator": m_label,
-            "Unit": unit,
-        }
-        r_row: Dict[str, Any] = {
-            "Category": grp,
-            "Financial Indicator": m_label,
-            "Unit": unit,
-            "_winner": winner_ticker,
-        }
         for t in tickers:
-            d_row[t] = _fmt_metric_val(num_vals[t], unit, pct_decimals=1)
-            r_row[t] = num_vals[t]
-
-        disp_rows.append(d_row)
-        raw_rows.append(r_row)
-
-    df_disp_18 = pd.DataFrame(disp_rows)
-    df_raw_18 = pd.DataFrame(raw_rows)
-
-    def _highlight_strongest(row: pd.Series) -> List[str]:
-        styles = [""] * len(row)
-        win = df_raw_18.loc[row.name, "_winner"]
-        if win and win in row.index:
-            col_idx = list(row.index).index(win)
-            styles[col_idx] = (
-                "background-color: rgba(22, 163, 74, 0.16); font-weight: 700;"
+            t_label = f"{t} ({'Holding' if t == holding_ticker else 'Peer'})"
+            y_rev_ts = [
+                _get_metric_val(df_ind, "Net Revenue", t, p) for p in periods
+            ]
+            y_npat_ts = [
+                _get_metric_val(df_ind, "Net Profit After Tax", t, p) for p in periods
+            ]
+            fig_rev_ts.add_trace(
+                go.Scatter(
+                    x=periods,
+                    y=y_rev_ts,
+                    mode="lines+markers",
+                    name=t_label,
+                    line=dict(color=colors[t], width=2.6),
+                    marker=dict(size=7),
+                    connectgaps=False,
+                ),
+                row=1,
+                col=1,
             )
-        return styles
-
-    styled_18 = df_disp_18.style.apply(_highlight_strongest, axis=1)
-    st.dataframe(
-        styled_18,
-        use_container_width=True,
-        hide_index=True,
-        height=690,
-    )
-
-    st.divider()
-
-    # -------------------------------------------------------------------------
-    # Analytical Insights (Strictly Grounded in Excel Figures)
-    # -------------------------------------------------------------------------
-    st.subheader(f"Analytical Insights – {selected_industry}")
-    insights = _generate_industry_insights(
-        industry_name=selected_industry,
-        df_ind=df_ind,
-        tickers=tickers,
-        company_names=company_names,
-    )
-    for bullet in insights["bullets"]:
-        st.markdown(f"- {bullet}")
-
-    if insights["validation_flags"]:
-        with st.expander(
-            f"Data Validation & Extreme/Zero Figure Flags ({len(insights['validation_flags'])} noted in `{sheet_meta['sheet']}`)",
-            expanded=True,
-        ):
-            st.caption(
-                "Zero and extreme figures from the Excel source are preserved without alteration and flagged below for analytical validation:"
+            fig_rev_ts.add_trace(
+                go.Scatter(
+                    x=periods,
+                    y=y_npat_ts,
+                    mode="lines+markers",
+                    name=t_label,
+                    line=dict(color=colors[t], width=2.6),
+                    marker=dict(size=7),
+                    connectgaps=False,
+                    showlegend=False,
+                ),
+                row=1,
+                col=2,
             )
-            for flag in insights["validation_flags"]:
-                st.markdown(f"- {flag}")
+        fig_rev_ts.update_yaxes(title_text="VND billion", row=1, col=1)
+        fig_rev_ts.update_yaxes(title_text="VND billion", row=1, col=2)
+        fig_rev_ts.update_layout(
+            height=370,
+            margin=dict(t=45, b=35, l=45, r=25),
+            legend=dict(
+                orientation="h", yanchor="bottom", y=1.08, xanchor="right", x=1.0
+            ),
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_rev_ts, use_container_width=True)
+        st.caption(
+            "*Note: 9M/2026 reflects 9-month cumulative figures as reported in the source workbook (not annualized)."
+        )
 
+    # Tab 2: Profitability Ratio Comparison Chart
+    with chart_tab2:
+        prof_metrics = [
+            ("Gross Profit Margin (GPM, %)", "GPM (%)"),
+            ("Net Profit Margin (NPM, %)", "NPM (%)"),
+            ("Return on Average Equity (ROAE, %)", "ROAE (%)"),
+            ("Return on Average Assets (ROAA, %)", "ROAA (%)"),
+        ]
+        fig_prof = go.Figure()
+        for t in tickers:
+            t_label = f"{t} – {_clean_company_name(company_names[t])} ({'Holding' if t == holding_ticker else 'Peer'})"
+            vals = [
+                _get_metric_val(df_ind, m_full, t, selected_period)
+                for m_full, _ in prof_metrics
+            ]
+            fig_prof.add_trace(
+                go.Bar(
+                    x=[m_short for _, m_short in prof_metrics],
+                    y=vals,
+                    name=t_label,
+                    marker_color=colors[t],
+                    text=[format_industry_metric_value(v, "%") for v in vals],
+                    textposition="outside",
+                )
+            )
+        fig_prof.update_layout(
+            title=f"Profitability Ratios Comparison – {selected_industry} ({selected_period})",
+            barmode="group",
+            yaxis_title="Percentage (%)",
+            height=420,
+            margin=dict(t=55, b=35, l=45, r=25),
+            legend=dict(
+                orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0
+            ),
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_prof, use_container_width=True)
 
-render = render_page
+    # Tab 3: Liquidity and Solvency Comparison
+    with chart_tab3:
+        fig_liq_sol = make_subplots(
+            rows=1,
+            cols=2,
+            subplot_titles=(
+                f"Liquidity & Interest Coverage ({selected_period}, x)",
+                f"Leverage & Solvency Ratios ({selected_period}, %)",
+            ),
+            horizontal_spacing=0.12,
+        )
+        liq_metrics = [
+            ("Current Ratio (CR, x)", "Current Ratio (x)"),
+            ("Interest Coverage Ratio (ICR, x)", "Interest Coverage (x)"),
+        ]
+        sol_metrics = [
+            ("Debt-to-Total Assets Ratio (D/A, %)", "Debt / Assets (%)"),
+            ("Debt-to-Equity Ratio (D/E, %)", "Debt / Equity (%)"),
+        ]
+        for t in tickers:
+            t_label = f"{t} ({'Holding' if t == holding_ticker else 'Peer'})"
+            y_liq = [
+                _get_metric_val(df_ind, m_f, t, selected_period)
+                for m_f, _ in liq_metrics
+            ]
+            y_sol = [
+                _get_metric_val(df_ind, m_f, t, selected_period)
+                for m_f, _ in sol_metrics
+            ]
+            fig_liq_sol.add_trace(
+                go.Bar(
+                    x=[m_s for _, m_s in liq_metrics],
+                    y=y_liq,
+                    name=t_label,
+                    marker_color=colors[t],
+                    text=[format_industry_metric_value(v, "x") for v in y_liq],
+                    textposition="outside",
+                ),
+                row=1,
+                col=1,
+            )
+            fig_liq_sol.add_trace(
+                go.Bar(
+                    x=[m_s for _, m_s in sol_metrics],
+                    y=y_sol,
+                    name=t_label,
+                    marker_color=colors[t],
+                    text=[format_industry_metric_value(v, "%") for v in y_sol],
+                    textposition="outside",
+                    showlegend=False,
+                ),
+                row=1,
+                col=2,
+            )
+        fig_liq_sol.update_yaxes(title_text="Multiple (x)", row=1, col=1)
+        fig_liq_sol.update_yaxes(title_text="Percentage (%)", row=1, col=2)
+        fig_liq_sol.update_layout(
+            barmode="group",
+            height=410,
+            margin=dict(t=55, b=35, l=45, r=25),
+            legend=dict(
+                orientation="h", yanchor="bottom", y=1.08, xanchor="right", x=1.0
+            ),
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_liq_sol, use_container_width=True)
 
+    # Tab 4: Valuation Ratio Comparison
+    with chart_tab4:
+        fig_val = make_subplots(
+            rows=1,
+            cols=2,
+            subplot_titles=(
+                f"Valuation Multiples – P/E & P/B ({selected_period}, x)",
+                f"Per-Share Indicators – EPS & BVPS ({selected_period}, VND)",
+            ),
+            horizontal_spacing=0.12,
+        )
+        mult_metrics = [
+            ("Price-to-Earnings Ratio (P/E, x)", "P/E (x)"),
+            ("Price-to-Book Value Ratio (P/B, x)", "P/B (x)"),
+        ]
+        ps_metrics = [
+            ("Earnings per Share (EPS, VND)", "EPS (VND)"),
+            ("Book Value per Share (BVPS, VND)", "BVPS (VND)"),
+        ]
+        for t in tickers:
+            t_label = f"{t} ({'Holding' if t == holding_ticker else 'Peer'})"
+            y_mult = [
+                _get_metric_val(df_ind, m_f, t, selected_period)
+                for m_f, _ in mult_metrics
+            ]
+            y_ps = [
+                _get_metric_val(df_ind, m_f, t, selected_period)
+                for m_f, _ in ps_metrics
+            ]
+            fig_val.add_trace(
+                go.Bar(
+                    x=[m_s for _, m_s in mult_metrics],
+                    y=y_mult,
+                    name=t_label,
+                    marker_color=colors[t],
+                    text=[format_industry_metric_value(v, "x") for v in y_mult],
+                    textposition="outside",
+                ),
+                row=1,
+                col=1,
+            )
+            fig_val.add_trace(
+                go.Bar(
+                    x=[m_s for _, m_s in ps_metrics],
+                    y=y_ps,
+                    name=t_label,
+                    marker_color=colors[t],
+                    text=[format_industry_metric_value(v, "VND") for v in y_ps],
+                    textposition="outside",
+                    showlegend=False,
+                ),
+                row=1,
+                col=2,
+            )
+        fig_val.update_yaxes(title_text="Multiple (x)", row=1, col=1)
+        fig_val.update_yaxes(title_text="VND / Share", row=1, col=2)
+        fig_val.update_layout(
+            barmode="group",
+            height=410,
+            margin=dict(t=55, b=35, l=45, r=25),
+            legend=dict(
+                orientation="h", yanchor="bottom", y=1.08, xanchor="right", x=1.0
+            ),
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_val, use_container_width=True)
 
-def main() -> None:
-    render_page()
+    # Tab 5: Custom Metric Explorer
+    with chart_tab5:
+        metric_options = [item["label"] for item in INDUSTRY_METRIC_CATALOG]
+        metric_meta_map = {item["label"]: item for item in INDUSTRY_METRIC_CATALOG}
+        chosen_metric = st.selectbox(
+            "Choose Financial Indicator to Inspect Across Periods",
+            options=metric_options,
+            index=0,
+            key="sec02_custom_metric",
+        )
+        chosen_meta = metric_meta_map[chosen_metric]
+        chosen_unit = chosen_meta["unit"]
+
+        fig_custom = go.Figure()
+        for t in tickers:
+            t_label = f"{t} – {_clean_company_name(company_names[t])} ({'Holding' if t == holding_ticker else 'Peer'})"
+            y_series = [
+                _get_metric_val(df_ind, chosen_metric, t, p) for p in periods
+            ]
+            fig_custom.add_trace(
+                go.Scatter(
+                    x=periods,
+                    y=y_series,
+                    mode="lines+markers+text",
+                    name=t_label,
+                    line=dict(color=colors[t], width=3.0),
+                    marker=dict(size=8),
+                    text=[
+                        format_industry_metric_value(v, chosen_unit)
+                        if v is not None
+                        else ""
+                        for v in y_series
+                    ],
+                    textposition="top center",
+                    connectgaps=False,
+                )
+            )
+        fig_custom.update_layout(
+            title=f"{chosen_metric} – {selected_industry} (2021 – 9M/2026)",
+            yaxis_title=chosen_unit,
+            xaxis_title="Reporting Period",
+            height=410,
+            margin=dict(t=55, b=35, l=45, r=25),
+            legend=dict(
+                orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0
+            ),
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_custom, use_container_width=True)
 
 
 if __name__ == "__main__":
-    main()
+    render_page()
