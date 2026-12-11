@@ -662,10 +662,10 @@ def _render_workbook_parameters_tab(mk_bundle: dict) -> None:
 
     st.markdown("#### Annualized Covariance Matrix")
     cov_df = pd.DataFrame(
-        cov_mat,
+        [[f"{float(val):.6f}" for val in row] for row in cov_mat],
         index=[f"{t} (Annual)" for t in TICKERS],
         columns=TICKERS,
-    ).applymap(lambda v: f"{v:.6f}")
+    )
     st.dataframe(cov_df, use_container_width=True)
 
 
