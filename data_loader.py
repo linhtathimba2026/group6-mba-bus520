@@ -443,22 +443,154 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     }
 
 
+def compute_portfolio_markowitz_pv(
+    weights: Dict[str, float],
+    mu_vec: np.ndarray,
+    cov_mat_daily: np.ndarray,
+    initial_capital_bn: float = 5.0,
+    horizon_years: int = 5,
+    discount_rate: float = 0.11,
+    trading_days: int = 252,
+) -> Dict[str, float]:
+    """Calculate Markowitz return, variance, std dev, PV, and Year-5 FV from Excel formulas.
+
+    Formulas match worksheet 'Efficient Frontier' exactly:
+      - Expected Annualized Return: E(Rp) = sum(w_i * E(R_i))        [Col T]
+      - Annualized Variance:        Var(Rp) = 252 * w^T * Cov_daily * w
+      - Annualized Std. Deviation:  Std(Rp) = sqrt(Var(Rp))           [Col S]
+      - Projected Portfolio Value:  FV_5 = C0 * (1 + E(Rp))^T
+      - Present Value (at r=11%):   PV = C0 * ((1 + E(Rp)) / (1 + r))^T [Col U]
+    """
+    w = np.array([float(weights[t]) for t in TICKERS], dtype=float)
+    exp_return = float(w @ mu_vec)
+    port_variance = float((w @ cov_mat_daily @ w) * trading_days)
+    port_std = float(np.sqrt(max(port_variance, 0.0)))
+    projected_fv_bn = float(
+        initial_capital_bn * ((1.0 + exp_return) ** horizon_years)
+    )
+    present_value_bn = float(
+        initial_capital_bn
+        * (((1.0 + exp_return) / (1.0 + discount_rate)) ** horizon_years)
+    )
+    return {
+        "Expected_Return": exp_return,
+        "Variance": port_variance,
+        "Volatility": port_std,
+        "Present_Value_Bn": present_value_bn,
+        "Projected_Value_Yr5_Bn": projected_fv_bn,
+    }
+
+
+def compute_exact_efficient_frontier(
+    mu_vec: np.ndarray,
+    cov_mat_daily: np.ndarray,
+    trading_days: int = 252,
+    n_points: int = 120,
+) -> pd.DataFrame:
+    """Compute the analytical long-only (w_i >= 0, sum(w_i) = 1) Markowitz frontier."""
+    cov_ann = cov_mat_daily * trading_days
+    inv_cov = np.linalg.inv(cov_ann)
+    ones = np.ones(len(mu_vec), dtype=float)
+
+    a = float(ones @ inv_cov @ ones)
+    b = float(ones @ inv_cov @ mu_vec)
+    c = float(mu_vec @ inv_cov @ mu_vec)
+    denom = a * c - b * b
+
+    # Global minimum-variance portfolio (long-only check)
+    w_gmv = (inv_cov @ ones) / a
+    if np.all(w_gmv >= -1e-10):
+        w_gmv = np.clip(w_gmv, 0.0, 1.0)
+        w_gmv /= w_gmv.sum()
+        min_ret = float(w_gmv @ mu_vec)
+    else:
+        min_ret = float(np.min(mu_vec))
+
+    max_ret = float(np.max(mu_vec))
+    target_returns = np.linspace(min_ret, max_ret, n_points)
+
+    frontier_rows: List[Dict[str, float]] = []
+    for target_r in target_returns:
+        candidates: List[np.ndarray] = []
+
+        # 1. Interior 3-asset analytical solution
+        if abs(denom) > 1e-16:
+            lam = (c - b * target_r) / denom
+            gam = (a * target_r - b) / denom
+            w_int = lam * (inv_cov @ ones) + gam * (inv_cov @ mu_vec)
+            if np.all(w_int >= -1e-9) and abs(w_int.sum() - 1.0) < 1e-6:
+                w_clean = np.clip(w_int, 0.0, 1.0)
+                w_clean /= w_clean.sum()
+                candidates.append(w_clean)
+
+        # 2. Two-asset boundary edges (one weight = 0)
+        for zero_idx in range(3):
+            active = [idx for idx in range(3) if idx != zero_idx]
+            i, j = active[0], active[1]
+            diff = mu_vec[i] - mu_vec[j]
+            if abs(diff) > 1e-14:
+                wi = (target_r - mu_vec[j]) / diff
+                wj = 1.0 - wi
+                if -1e-9 <= wi <= 1.0 + 1e-9 and -1e-9 <= wj <= 1.0 + 1e-9:
+                    w_edge = np.zeros(3, dtype=float)
+                    w_edge[i] = np.clip(wi, 0.0, 1.0)
+                    w_edge[j] = np.clip(wj, 0.0, 1.0)
+                    if w_edge.sum() > 0:
+                        w_edge /= w_edge.sum()
+                        candidates.append(w_edge)
+
+        # 3. Single-asset corners
+        for k in range(3):
+            if abs(mu_vec[k] - target_r) < 1e-6:
+                w_corner = np.zeros(3, dtype=float)
+                w_corner[k] = 1.0
+                candidates.append(w_corner)
+
+        if candidates:
+            best_w = min(candidates, key=lambda w: float(w @ cov_ann @ w))
+            best_vol = float(np.sqrt(max(float(best_w @ cov_ann @ best_w), 0.0)))
+            best_ret = float(best_w @ mu_vec)
+            frontier_rows.append(
+                {
+                    "Volatility": best_vol,
+                    "Expected_Return": best_ret,
+                    "Weight_DHG": float(best_w[0]),
+                    "Weight_BMP": float(best_w[1]),
+                    "Weight_GMD": float(best_w[2]),
+                }
+            )
+
+    df_ef = pd.DataFrame(frontier_rows).sort_values("Expected_Return").reset_index(drop=True)
+    # Keep strictly upper efficient frontier (above minimum-variance point)
+    if not df_ef.empty:
+        gmv_idx = int(df_ef["Volatility"].idxmin())
+        df_ef = df_ef.iloc[gmv_idx:].reset_index(drop=True)
+    return df_ef
+
+
 @st.cache_data(show_spinner=False)
 def load_markowitz_frontier() -> Dict[str, Any]:
-    """Load Monte Carlo efficient frontier portfolios, covariance, and valuation inputs."""
+    """Load historical prices, returns, covariance matrix, and frontier from Excel."""
     path = _resolve_workbook(
-        ["DHG_BMP_GMD_Markowitz_PV.xlsx", "DHG_BMP_GMD_Markowitz_PV (1).xlsx"]
+        ["DHG_BMP_GMD_Markowitz_PV (1).xlsx", "DHG_BMP_GMD_Markowitz_PV.xlsx"]
     )
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     ws = wb["Efficient Frontier"]
 
-    mu_vec = np.array(
+    # Read workbook scalar parameters (M1, W3:W5)
+    trading_days = int(TRADING_DAYS_PER_YEAR)
+    cap_val = ws["W3"].value
+    hor_val = ws["W4"].value
+    disc_val = ws["W5"].value
+    initial_capital_bn = float(cap_val) if cap_val is not None else float(INITIAL_CAPITAL_VND / 1e9)
+    horizon_years = int(hor_val) if hor_val is not None else int(HORIZON_YEARS)
+    discount_rate = float(disc_val) if disc_val is not None else float(TARGET_ANNUAL_RETURN)
+
+    # Read Excel pre-calculated annualized returns (M3:O3) & daily covariance (M7:O9)
+    excel_mu_vec = np.array(
         [ws["M3"].value, ws["N3"].value, ws["O3"].value], dtype=float
     )
-    daily_std_vec = np.array(
-        [ws["M4"].value, ws["N4"].value, ws["O4"].value], dtype=float
-    )
-    cov_mat = np.array(
+    excel_cov_mat = np.array(
         [
             [ws["M7"].value, ws["N7"].value, ws["O7"].value],
             [ws["M8"].value, ws["N8"].value, ws["O8"].value],
@@ -467,15 +599,23 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         dtype=float,
     )
 
-    init_cap_bn = float(ws["W3"].value) if ws["W3"].value is not None else 5.0
-    horizon_yrs = int(ws["W4"].value) if ws["W4"].value is not None else 5
-    req_return = float(ws["W5"].value) if ws["W5"].value is not None else 0.11
-    trading_days = 252
+    # Read historical price series (A3:D1244) and reproduce Excel return/covariance logic
+    price_records: List[Dict[str, Any]] = []
+    for row in ws.iter_rows(min_row=3, max_row=ws.max_row, min_col=1, max_col=4, values_only=True):
+        ex_date, p_dhg, p_bmp, p_gmd = row
+        if ex_date is not None and p_dhg is not None and p_bmp is not None and p_gmd is not None:
+            price_records.append(
+                {
+                    "Raw_Date": ex_date,
+                    "DHG": float(p_dhg),
+                    "BMP": float(p_bmp),
+                    "GMD": float(p_gmd),
+                }
+            )
 
-    sim_records = []
-    for row in ws.iter_rows(
-        min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True
-    ):
+    # Read Monte Carlo simulated portfolios (L15:U1244)
+    sim_records: List[Dict[str, Any]] = []
+    for row in ws.iter_rows(min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True):
         port_id, _, _, _, w_dhg, w_bmp, w_gmd, port_std, port_er, pv_11 = row
         if port_id is not None and w_dhg is not None and port_std is not None:
             sim_records.append(
@@ -485,47 +625,90 @@ def load_markowitz_frontier() -> Dict[str, Any]:
                     "Weight_BMP": float(w_bmp),
                     "Weight_GMD": float(w_gmd),
                     "Volatility": float(port_std),
-                    "Variance": float(port_std) ** 2,
                     "Expected_Return": float(port_er),
                     "PV_at_11pct_Bn": float(pv_11),
+                    "Projected_Value_Yr5_Bn": float(
+                        initial_capital_bn * ((1.0 + float(port_er)) ** horizon_years)
+                    ),
                 }
             )
     wb.close()
 
-    df_sim = pd.DataFrame(sim_records)
-    min_var_row = df_sim.loc[df_sim["Volatility"].idxmin()].to_dict()
+    # Reproduce Excel daily simple returns (=B3/B4-1) from descending price rows
+    df_prices = pd.DataFrame(price_records)
+    ret_dhg = df_prices["DHG"].iloc[:-1].to_numpy() / df_prices["DHG"].iloc[1:].to_numpy() - 1.0
+    ret_bmp = df_prices["BMP"].iloc[:-1].to_numpy() / df_prices["BMP"].iloc[1:].to_numpy() - 1.0
+    ret_gmd = df_prices["GMD"].iloc[:-1].to_numpy() / df_prices["GMD"].iloc[1:].to_numpy() - 1.0
+    ret_matrix = np.column_stack([ret_dhg, ret_bmp, ret_gmd])
 
-    w_approved = np.array([APPROVED_WEIGHTS[t] for t in TICKERS], dtype=float)
-    approved_er = float(w_approved @ mu_vec)
-    approved_daily_var = float(w_approved @ cov_mat @ w_approved)
-    approved_ann_var = approved_daily_var * trading_days
-    approved_vol = float(np.sqrt(approved_ann_var))
-    approved_pv_bn = init_cap_bn * ((1.0 + approved_er) / (1.0 + req_return)) ** horizon_yrs
-    approved_fv_bn = init_cap_bn * ((1.0 + approved_er) ** horizon_yrs)
+    recomputed_mu_vec = (1.0 + np.mean(ret_matrix, axis=0)) ** trading_days - 1.0
+    recomputed_cov_mat = np.cov(ret_matrix, rowvar=False, ddof=0)
+
+    # Validate exact agreement with Excel cells M3:O3 and M7:O9
+    mu_max_diff = float(np.max(np.abs(recomputed_mu_vec - excel_mu_vec)))
+    cov_max_diff = float(np.max(np.abs(recomputed_cov_mat - excel_cov_mat)))
+
+    df_sim = pd.DataFrame(sim_records)
+    df_sim["Sharpe_Proxy"] = (
+        df_sim["Expected_Return"] - RISK_FREE_RATE_ANNUAL
+    ) / df_sim["Volatility"]
+
+    min_var_row = df_sim.loc[df_sim["Volatility"].idxmin()].to_dict()
+    max_sharpe_row = df_sim.loc[df_sim["Sharpe_Proxy"].idxmax()].to_dict()
+
+    orig_metrics = compute_portfolio_markowitz_pv(
+        weights=APPROVED_WEIGHTS,
+        mu_vec=recomputed_mu_vec,
+        cov_mat_daily=recomputed_cov_mat,
+        initial_capital_bn=initial_capital_bn,
+        horizon_years=horizon_years,
+        discount_rate=discount_rate,
+        trading_days=trading_days,
+    )
+    approved_sharpe = (
+        (orig_metrics["Expected_Return"] - RISK_FREE_RATE_ANNUAL)
+        / orig_metrics["Volatility"]
+    )
+
+    df_efficient_frontier = compute_exact_efficient_frontier(
+        mu_vec=recomputed_mu_vec,
+        cov_mat_daily=recomputed_cov_mat,
+        trading_days=trading_days,
+        n_points=120,
+    )
 
     return {
         "source_file": path.name,
         "sheet_name": "Efficient Frontier",
+        "price_obs_count": int(len(df_prices)),
+        "return_obs_count": int(len(ret_matrix)),
         "trading_days": trading_days,
-        "initial_capital_bn": init_cap_bn,
-        "horizon_years": horizon_yrs,
-        "required_return": req_return,
-        "asset_expected_returns": dict(zip(TICKERS, mu_vec.tolist())),
-        "asset_daily_std": dict(zip(TICKERS, daily_std_vec.tolist())),
-        "asset_annual_std": dict(
-            zip(TICKERS, (daily_std_vec * np.sqrt(trading_days)).tolist())
-        ),
-        "cov_matrix_daily": cov_mat,
+        "initial_capital_bn": initial_capital_bn,
+        "horizon_years": horizon_years,
+        "discount_rate": discount_rate,
+        "mu_vec": recomputed_mu_vec,
+        "cov_matrix_daily": recomputed_cov_mat,
+        "excel_mu_vec": excel_mu_vec,
+        "excel_cov_matrix_daily": excel_cov_mat,
+        "validation": {
+            "mu_max_abs_diff": mu_max_diff,
+            "cov_max_abs_diff": cov_max_diff,
+            "matches_excel": bool(mu_max_diff < 1e-12 and cov_max_diff < 1e-15),
+        },
+        "asset_expected_returns": dict(zip(TICKERS, recomputed_mu_vec.tolist())),
         "df_sim": df_sim,
+        "df_efficient_frontier": df_efficient_frontier,
         "min_var_ref": min_var_row,
-        "approved_weights": dict(APPROVED_WEIGHTS),
+        "max_sharpe_ref": max_sharpe_row,
+        "original_weights": dict(APPROVED_WEIGHTS),
+        "original_metrics": orig_metrics,
         "approved_metrics": {
-            "Expected_Return": approved_er,
-            "Daily_Variance": approved_daily_var,
-            "Annual_Variance": approved_ann_var,
-            "Volatility": approved_vol,
-            "PV_at_11pct_Bn": approved_pv_bn,
-            "FV_at_Horizon_Bn": approved_fv_bn,
+            "Expected_Return": orig_metrics["Expected_Return"],
+            "Variance": orig_metrics["Variance"],
+            "Volatility": orig_metrics["Volatility"],
+            "PV_at_11pct_Bn": orig_metrics["Present_Value_Bn"],
+            "Projected_Value_Yr5_Bn": orig_metrics["Projected_Value_Yr5_Bn"],
+            "Sharpe_Proxy": approved_sharpe,
         },
     }
 
