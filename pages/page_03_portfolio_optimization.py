@@ -9,7 +9,6 @@ Comparison & Allocation tables, and a 2x2 visualization grid.
 
 import html
 from typing import Any, Dict, List
-import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -45,6 +44,9 @@ STOCK_UNIVERSE: List[Dict[str, str]] = [
     },
 ]
 
+COMPANY_NAME_MAP: Dict[str, str] = {
+    item["ticker"]: item["company"] for item in STOCK_UNIVERSE
+}
 COLOR_MAP: Dict[str, str] = {item["ticker"]: item["color"] for item in STOCK_UNIVERSE}
 ORIG_COLOR = "#1B4F72"
 USER_COLOR = "#D97706"
@@ -253,6 +255,34 @@ def _inject_compact_styles() -> None:
             letter-spacing: 0.4px;
             margin: 6px 0 6px 0;
         }
+        .sec03-table {
+            width: 100%;
+            border-collapse: collapse;
+            background: #FFFFFF;
+            border: 1px solid #E2E8F0;
+            border-radius: 8px;
+            overflow: hidden;
+            font-size: 12.5px;
+        }
+        .sec03-table th {
+            background: #F8FAFC;
+            color: #334155;
+            font-weight: 700;
+            text-align: left;
+            padding: 8px 10px;
+            border-bottom: 1px solid #E2E8F0;
+        }
+        .sec03-table td {
+            padding: 7px 10px;
+            border-bottom: 1px solid #F1F5F9;
+            color: #0F172A;
+        }
+        .sec03-table tr.total-row td {
+            background: #F8FAFC;
+            font-weight: 700;
+            border-top: 1.5px solid #CBD5E1;
+            border-bottom: none;
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -265,23 +295,23 @@ def _render_top_banner(
     """Render compact header with investor profile parameters."""
     banner_html = (
         '<div class="sec03-header">'
-        '<div>'
+        "<div>"
         '<div class="sec03-title">SECTION 03 – MARKOWITZ PORTFOLIO OPTIMIZATION</div>'
         '<div class="sec03-sub">Interactive Asset Allocation, Risk-Return Frontier &amp; Present Value Valuation</div>'
-        '</div>'
+        "</div>"
         '<div class="sec03-pills">'
         f'<span class="sec03-pill">Capital: VND {initial_capital_bn:,.0f} bn</span>'
         f'<span class="sec03-pill">Horizon: {horizon_years} Years</span>'
         '<span class="sec03-pill">Risk Tolerance: Moderate</span>'
         f'<span class="sec03-pill">Target / Discount Rate: {discount_rate * 100:.1f}%</span>'
-        '</div>'
-        '</div>'
+        "</div>"
+        "</div>"
     )
     st.markdown(banner_html, unsafe_allow_html=True)
 
 
 def _render_compact_universe() -> None:
-    """Render compact horizontal stock cards for DHG, BMP, and GMD."""
+    """Render compact stock cards for DHG, BMP, and GMD."""
     st.markdown(
         '<div class="sec03-section-label">Selected Investment Universe</div>',
         unsafe_allow_html=True,
@@ -297,9 +327,9 @@ def _render_compact_universe() -> None:
             f'<span style="font-size:14px;font-weight:800;color:{col};">{t}</span>'
             f'<span style="font-size:11px;font-weight:600;color:#475569;background:#F1F5F9;'
             f'padding:1px 7px;border-radius:10px;">{ind}</span>'
-            f'</div>'
+            f"</div>"
             f'<div style="font-size:12px;color:#334155;margin-top:2px;">{comp}</div>'
-            f'</div>'
+            f"</div>"
         )
         st.markdown(card_html, unsafe_allow_html=True)
 
@@ -346,15 +376,15 @@ def _render_weight_controls(orig_weights: Dict[str, float]) -> Dict[str, float]:
     bar_html = (
         '<div style="margin-top:2px;">'
         '<div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;color:#334155;margin-bottom:3px;">'
-        f'<span>DHG: {w_dhg_pct:.2f}% &nbsp;|&nbsp; BMP: {w_bmp_pct:.2f}% &nbsp;|&nbsp; GMD: {w_gmd_pct:.2f}%</span>'
+        f"<span>DHG: {w_dhg_pct:.2f}% &nbsp;|&nbsp; BMP: {w_bmp_pct:.2f}% &nbsp;|&nbsp; GMD: {w_gmd_pct:.2f}%</span>"
         f'<span style="color:#15803D;">Total Allocation: {total_pct:.2f}%</span>'
-        '</div>'
+        "</div>"
         '<div style="width:100%;height:12px;border-radius:6px;overflow:hidden;display:flex;background:#E2E8F0;">'
         f'<div style="width:{w_dhg_pct:.4f}%;background:{COLOR_MAP["DHG"]};" title="DHG: {w_dhg_pct:.2f}%"></div>'
         f'<div style="width:{w_bmp_pct:.4f}%;background:{COLOR_MAP["BMP"]};" title="BMP: {w_bmp_pct:.2f}%"></div>'
         f'<div style="width:{w_gmd_pct:.4f}%;background:{COLOR_MAP["GMD"]};" title="GMD: {w_gmd_pct:.2f}%"></div>'
-        '</div>'
-        '</div>'
+        "</div>"
+        "</div>"
     )
     st.markdown(bar_html, unsafe_allow_html=True)
     return w_dec
@@ -408,9 +438,13 @@ def _render_kpi_cards(
             "title": "Projected Portfolio Value – Year 5",
             "user_str": _fmt_vnd_bn(user_metrics["Projected_Value_Yr5_Bn"], 2),
             "orig_str": _fmt_vnd_bn(orig_metrics["Projected_Value_Yr5_Bn"], 2),
-            "diff": user_metrics["Projected_Value_Yr5_Bn"] - orig_metrics["Projected_Value_Yr5_Bn"],
+            "diff": (
+                user_metrics["Projected_Value_Yr5_Bn"]
+                - orig_metrics["Projected_Value_Yr5_Bn"]
+            ),
             "diff_str": _fmt_vnd_bn(
-                user_metrics["Projected_Value_Yr5_Bn"] - orig_metrics["Projected_Value_Yr5_Bn"],
+                user_metrics["Projected_Value_Yr5_Bn"]
+                - orig_metrics["Projected_Value_Yr5_Bn"],
                 2,
                 signed=True,
             ),
@@ -430,8 +464,8 @@ def _render_kpi_cards(
                 f'<div class="kpi-sub-row">'
                 f'<span>Original: <b>{html.escape(spec["orig_str"])}</b></span>'
                 f'<span style="font-weight:700;color:{d_color};">{html.escape(spec["diff_str"])}</span>'
-                f'</div>'
-                f'</div>'
+                f"</div>"
+                f"</div>"
             )
             st.markdown(card_html, unsafe_allow_html=True)
 
@@ -449,22 +483,21 @@ def _build_chart_frontier(
     """Chart 1: Expected Return vs. Standard Deviation with Efficient Frontier."""
     fig = go.Figure()
 
-    # Simulated feasible portfolios from Excel
-    fig.add_trace(
-        go.Scatter(
-            x=df_sim["Volatility"] * 100.0,
-            y=df_sim["Expected_Return"] * 100.0,
-            mode="markers",
-            name="Feasible Portfolios (Excel Sim)",
-            marker=dict(size=4.5, color="#CBD5E1", opacity=0.55),
-            hovertemplate=(
-                "Std. Dev: %{x:.2f}%<br>"
-                "Expected Return: %{y:.2f}%<extra>Simulated</extra>"
-            ),
+    if not df_sim.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=df_sim["Volatility"] * 100.0,
+                y=df_sim["Expected_Return"] * 100.0,
+                mode="markers",
+                name="Feasible Portfolios (Excel Sim)",
+                marker=dict(size=4.5, color="#CBD5E1", opacity=0.55),
+                hovertemplate=(
+                    "Std. Dev: %{x:.2f}%<br>"
+                    "Expected Return: %{y:.2f}%<extra>Simulated</extra>"
+                ),
+            )
         )
-    )
 
-    # Analytical Efficient Frontier curve
     if not df_ef.empty:
         fig.add_trace(
             go.Scatter(
@@ -480,7 +513,6 @@ def _build_chart_frontier(
             )
         )
 
-    # Original Markowitz Portfolio
     orig_x = orig_metrics["Volatility"] * 100.0
     orig_y = orig_metrics["Expected_Return"] * 100.0
     fig.add_trace(
@@ -506,7 +538,6 @@ def _build_chart_frontier(
         )
     )
 
-    # User-Adjusted Portfolio
     user_x = user_metrics["Volatility"] * 100.0
     user_y = user_metrics["Expected_Return"] * 100.0
     fig.add_trace(
@@ -532,7 +563,6 @@ def _build_chart_frontier(
         )
     )
 
-    # Provisional 11% Target Return reference line
     target_pct = discount_rate * 100.0
     fig.add_hline(
         y=target_pct,
@@ -812,32 +842,38 @@ def _render_comparison_and_allocation_tables(
         rows: List[Dict[str, Any]] = [
             {
                 "Metric": "DHG Weight",
-                "Original Markowitz Portfolio": _fmt_pct(orig_weights["DHG"], 2),
-                "User-Adjusted Portfolio": _fmt_pct(user_weights["DHG"], 2),
-                "Difference": _fmt_pct(user_weights["DHG"] - orig_weights["DHG"], 2, signed=True),
+                "Original": _fmt_pct(orig_weights["DHG"], 2),
+                "Adjusted": _fmt_pct(user_weights["DHG"], 2),
+                "Difference": _fmt_pct(
+                    user_weights["DHG"] - orig_weights["DHG"], 2, signed=True
+                ),
                 "_diff": user_weights["DHG"] - orig_weights["DHG"],
                 "_sentiment": "neutral",
             },
             {
                 "Metric": "BMP Weight",
-                "Original Markowitz Portfolio": _fmt_pct(orig_weights["BMP"], 2),
-                "User-Adjusted Portfolio": _fmt_pct(user_weights["BMP"], 2),
-                "Difference": _fmt_pct(user_weights["BMP"] - orig_weights["BMP"], 2, signed=True),
+                "Original": _fmt_pct(orig_weights["BMP"], 2),
+                "Adjusted": _fmt_pct(user_weights["BMP"], 2),
+                "Difference": _fmt_pct(
+                    user_weights["BMP"] - orig_weights["BMP"], 2, signed=True
+                ),
                 "_diff": user_weights["BMP"] - orig_weights["BMP"],
                 "_sentiment": "neutral",
             },
             {
                 "Metric": "GMD Weight",
-                "Original Markowitz Portfolio": _fmt_pct(orig_weights["GMD"], 2),
-                "User-Adjusted Portfolio": _fmt_pct(user_weights["GMD"], 2),
-                "Difference": _fmt_pct(user_weights["GMD"] - orig_weights["GMD"], 2, signed=True),
+                "Original": _fmt_pct(orig_weights["GMD"], 2),
+                "Adjusted": _fmt_pct(user_weights["GMD"], 2),
+                "Difference": _fmt_pct(
+                    user_weights["GMD"] - orig_weights["GMD"], 2, signed=True
+                ),
                 "_diff": user_weights["GMD"] - orig_weights["GMD"],
                 "_sentiment": "neutral",
             },
             {
                 "Metric": "Total Allocation",
-                "Original Markowitz Portfolio": _fmt_pct(sum(orig_weights.values()), 2),
-                "User-Adjusted Portfolio": _fmt_pct(sum(user_weights.values()), 2),
+                "Original": _fmt_pct(sum(orig_weights.values()), 2),
+                "Adjusted": _fmt_pct(sum(user_weights.values()), 2),
                 "Difference": _fmt_pct(
                     sum(user_weights.values()) - sum(orig_weights.values()),
                     2,
@@ -848,8 +884,8 @@ def _render_comparison_and_allocation_tables(
             },
             {
                 "Metric": "Expected Annualized Return",
-                "Original Markowitz Portfolio": _fmt_pct(orig_metrics["Expected_Return"], 2),
-                "User-Adjusted Portfolio": _fmt_pct(user_metrics["Expected_Return"], 2),
+                "Original": _fmt_pct(orig_metrics["Expected_Return"], 2),
+                "Adjusted": _fmt_pct(user_metrics["Expected_Return"], 2),
                 "Difference": _fmt_pct(
                     user_metrics["Expected_Return"] - orig_metrics["Expected_Return"],
                     2,
@@ -860,8 +896,8 @@ def _render_comparison_and_allocation_tables(
             },
             {
                 "Metric": "Portfolio Variance",
-                "Original Markowitz Portfolio": _fmt_pct(orig_metrics["Variance"], 2),
-                "User-Adjusted Portfolio": _fmt_pct(user_metrics["Variance"], 2),
+                "Original": _fmt_pct(orig_metrics["Variance"], 2),
+                "Adjusted": _fmt_pct(user_metrics["Variance"], 2),
                 "Difference": _fmt_pct(
                     user_metrics["Variance"] - orig_metrics["Variance"],
                     2,
@@ -872,8 +908,8 @@ def _render_comparison_and_allocation_tables(
             },
             {
                 "Metric": "Standard Deviation",
-                "Original Markowitz Portfolio": _fmt_pct(orig_metrics["Volatility"], 2),
-                "User-Adjusted Portfolio": _fmt_pct(user_metrics["Volatility"], 2),
+                "Original": _fmt_pct(orig_metrics["Volatility"], 2),
+                "Adjusted": _fmt_pct(user_metrics["Volatility"], 2),
                 "Difference": _fmt_pct(
                     user_metrics["Volatility"] - orig_metrics["Volatility"],
                     2,
@@ -883,9 +919,9 @@ def _render_comparison_and_allocation_tables(
                 "_sentiment": "lower",
             },
             {
-                "Metric": "Present Value",
-                "Original Markowitz Portfolio": _fmt_vnd_bn(orig_metrics["Present_Value_Bn"], 2),
-                "User-Adjusted Portfolio": _fmt_vnd_bn(user_metrics["Present_Value_Bn"], 2),
+                "Metric": "Present Value (at 11%)",
+                "Original": _fmt_vnd_bn(orig_metrics["Present_Value_Bn"], 2),
+                "Adjusted": _fmt_vnd_bn(user_metrics["Present_Value_Bn"], 2),
                 "Difference": _fmt_vnd_bn(
                     user_metrics["Present_Value_Bn"] - orig_metrics["Present_Value_Bn"],
                     2,
@@ -896,198 +932,174 @@ def _render_comparison_and_allocation_tables(
             },
             {
                 "Metric": "Projected Portfolio Value – Year 5",
-                "Original Markowitz Portfolio": _fmt_vnd_bn(orig_metrics["Projected_Value_Yr5_Bn"], 2),
-                "User-Adjusted Portfolio": _fmt_vnd_bn(user_metrics["Projected_Value_Yr5_Bn"], 2),
+                "Original": _fmt_vnd_bn(orig_metrics["Projected_Value_Yr5_Bn"], 2),
+                "Adjusted": _fmt_vnd_bn(user_metrics["Projected_Value_Yr5_Bn"], 2),
                 "Difference": _fmt_vnd_bn(
-                    user_metrics["Projected_Value_Yr5_Bn"] - orig_metrics["Projected_Value_Yr5_Bn"],
+                    user_metrics["Projected_Value_Yr5_Bn"]
+                    - orig_metrics["Projected_Value_Yr5_Bn"],
                     2,
                     signed=True,
                 ),
-                "_diff": user_metrics["Projected_Value_Yr5_Bn"] - orig_metrics["Projected_Value_Yr5_Bn"],
+                "_diff": (
+                    user_metrics["Projected_Value_Yr5_Bn"]
+                    - orig_metrics["Projected_Value_Yr5_Bn"]
+                ),
                 "_sentiment": "higher",
             },
         ]
 
-        df_meta = pd.DataFrame(rows)
-        df_disp = df_meta[
-            [
-                "Metric",
-                "Original Markowitz Portfolio",
-                "User-Adjusted Portfolio",
-                "Difference",
-            ]
-        ].copy()
-
-        def _style_comparison_row(row: pd.Series) -> List[str]:
-            styles = ["", "", "font-weight: 600;", ""]
-            sentiment = df_meta.loc[row.name, "_sentiment"]
-            diff_val = float(df_meta.loc[row.name, "_diff"])
-            if sentiment in {"higher", "lower"} and abs(diff_val) >= 1e-6:
-                favorable = (diff_val > 0) if sentiment == "higher" else (diff_val < 0)
-                if favorable:
-                    styles[3] = (
-                        "color: #15803D; background-color: rgba(22, 163, 74, 0.12); font-weight: 700;"
-                    )
-                else:
-                    styles[3] = (
-                        "color: #B91C1C; background-color: rgba(220, 38, 38, 0.10); font-weight: 700;"
-                    )
+        comp_body_html = ""
+        for r in rows:
+            sentiment = r["_sentiment"]
+            if sentiment == "neutral":
+                diff_color = "#475569"
             else:
-                styles[3] = "color: #475569;"
-            return styles
+                diff_color = _delta_badge_color(r["_diff"], sentiment == "higher")
 
-        st.dataframe(
-            df_disp.style.apply(_style_comparison_row, axis=1),
-            use_container_width=True,
-            hide_index=True,
-            height=352,
+            comp_body_html += (
+                "<tr>"
+                f"<td><b>{html.escape(r['Metric'])}</b></td>"
+                f"<td>{html.escape(r['Original'])}</td>"
+                f"<td>{html.escape(r['Adjusted'])}</td>"
+                f"<td style='font-weight:700;color:{diff_color};'>{html.escape(r['Difference'])}</td>"
+                "</tr>"
+            )
+
+        comp_table_html = (
+            '<table class="sec03-table">'
+            "<thead><tr>"
+            "<th>Metric</th>"
+            "<th>Original Markowitz</th>"
+            "<th>User-Adjusted</th>"
+            "<th>Difference</th>"
+            "</tr></thead>"
+            f"<tbody>{comp_body_html}</tbody>"
+            "</table>"
         )
+        st.markdown(comp_table_html, unsafe_allow_html=True)
 
     with col_alloc:
         st.markdown(
-            f'<div class="sec03-section-label">Investment Allocation (Initial Capital: VND {initial_capital_bn:,.0f} Billion)</div>',
+            '<div class="sec03-section-label">User-Adjusted Capital Allocation</div>',
             unsafe_allow_html=True,
         )
 
         initial_capital_vnd = initial_capital_bn * 1e9
-        alloc_rows: List[Dict[str, str]] = []
-        for ticker in TICKERS:
-            w = user_weights[ticker]
-            amt_bn = w * initial_capital_bn
-            amt_vnd = w * initial_capital_vnd
-            alloc_rows.append(
-                {
-                    "Stock": ticker,
-                    "Weight": _fmt_pct(w, 2),
-                    "Investment Amount (VND bn)": f"VND {amt_bn:,.3f} bn",
-                    "Investment Amount (VND)": _fmt_full_vnd(amt_vnd),
-                }
+        alloc_body_html = ""
+        for t in TICKERS:
+            w = user_weights[t]
+            cap_bn = w * initial_capital_bn
+            cap_vnd = w * initial_capital_vnd
+            col = COLOR_MAP[t]
+            alloc_body_html += (
+                "<tr>"
+                f"<td><span style='font-weight:800;color:{col};'>{html.escape(t)}</span></td>"
+                f"<td>{html.escape(COMPANY_NAME_MAP[t])}</td>"
+                f"<td>{_fmt_pct(w, 2)}</td>"
+                f"<td>{_fmt_vnd_bn(cap_bn, 3)}</td>"
+                f"<td>{_fmt_full_vnd(cap_vnd)}</td>"
+                "</tr>"
             )
-        alloc_rows.append(
-            {
-                "Stock": "Total",
-                "Weight": "100.00%",
-                "Investment Amount (VND bn)": f"VND {initial_capital_bn:,.3f} bn",
-                "Investment Amount (VND)": _fmt_full_vnd(initial_capital_vnd),
-            }
+
+        alloc_body_html += (
+            '<tr class="total-row">'
+            "<td>TOTAL</td>"
+            "<td>Approved Portfolio</td>"
+            f"<td>{_fmt_pct(sum(user_weights.values()), 2)}</td>"
+            f"<td>{_fmt_vnd_bn(initial_capital_bn, 2)}</td>"
+            f"<td>{_fmt_full_vnd(initial_capital_vnd)}</td>"
+            "</tr>"
         )
 
-        df_alloc = pd.DataFrame(alloc_rows)
-
-        def _style_alloc_total(row: pd.Series) -> List[str]:
-            if row["Stock"] == "Total":
-                return ["font-weight: 800; background-color: #F1F5F9;"] * len(row)
-            return [""] * len(row)
-
-        st.dataframe(
-            df_alloc.style.apply(_style_alloc_total, axis=1),
-            use_container_width=True,
-            hide_index=True,
-            height=178,
+        alloc_table_html = (
+            '<table class="sec03-table">'
+            "<thead><tr>"
+            "<th>Ticker</th>"
+            "<th>Company</th>"
+            "<th>Weight</th>"
+            "<th>Capital (Bn)</th>"
+            "<th>Capital (VND)</th>"
+            "</tr></thead>"
+            f"<tbody>{alloc_body_html}</tbody>"
+            "</table>"
         )
-
-        # Compact Asset Expected Return & Methodology Reference Box
-        asset_er_html = (
-            '<div style="background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;'
-            'padding:10px 12px;margin-top:8px;font-size:11.5px;color:#334155;">'
-            '<div style="font-weight:700;color:#0F172A;margin-bottom:4px;">'
-            'Workbook Parameters &amp; Asset Expected Returns (n = 252)'
-            '</div>'
-            '<div style="line-height:1.55;">'
-            '• <b>DHG</b> E(R): 7.12% &nbsp;|&nbsp; <b>BMP</b> E(R): 38.64% &nbsp;|&nbsp; <b>GMD</b> E(R): 16.44%<br>'
-            '• <b>PV Formula:</b> C₀ × [(1 + E(Rₚ)) / (1 + 11.0%)]⁵<br>'
-            '• <b>Year-5 Value:</b> C₀ × (1 + E(Rₚ))⁵ &nbsp;(C₀ = VND 5 billion)<br>'
-            '• <b>Original Markowitz Weights:</b> DHG 58.7%, BMP 23.2%, GMD 18.1%'
-            '</div>'
-            '</div>'
-        )
-        st.markdown(asset_er_html, unsafe_allow_html=True)
+        st.markdown(alloc_table_html, unsafe_allow_html=True)
 
 
 # -----------------------------------------------------------------------------
-# Page Entry Point
+# Main Page Entry Point
 # -----------------------------------------------------------------------------
-def render_page() -> None:
-    """Render Section 03 – Interactive Markowitz Portfolio Optimization."""
+def render_page_03() -> None:
+    """Render Section 03 – Interactive Markowitz Portfolio Optimization Dashboard."""
     _inject_compact_styles()
     _init_weight_state()
 
-    mk_data = load_markowitz_frontier()
-    mu_vec: np.ndarray = mk_data["mu_vec"]
-    cov_mat_daily: np.ndarray = mk_data["cov_matrix_daily"]
-    initial_capital_bn: float = mk_data["initial_capital_bn"]
-    horizon_years: int = mk_data["horizon_years"]
-    discount_rate: float = mk_data["discount_rate"]
-    trading_days: int = mk_data["trading_days"]
-    orig_weights: Dict[str, float] = mk_data["original_weights"]
-    orig_metrics: Dict[str, float] = mk_data["original_metrics"]
+    ef_bundle = load_markowitz_frontier()
+    mu_vec = ef_bundle["mu_vec"]
+    cov_mat = ef_bundle["cov_mat"]
+    df_sim = ef_bundle["df_sim"]
+    df_ef = ef_bundle["df_ef"]
+    orig_weights = ef_bundle["orig_weights"]
+    initial_capital_bn = float(ef_bundle["initial_capital_bn"])
+    horizon_years = int(ef_bundle["horizon_years"])
+    discount_rate = float(ef_bundle["discount_rate"])
 
-    # 1. Top Header Banner
     _render_top_banner(initial_capital_bn, horizon_years, discount_rate)
 
-    # 2. Top Row: Compact Investment Universe + Interactive Weight Controls
-    top_left, top_right = st.columns([1.05, 1.95], gap="medium")
-    with top_left:
-        with st.container(border=True):
-            _render_compact_universe()
-    with top_right:
-        with st.container(border=True):
-            user_weights = _render_weight_controls(orig_weights)
+    col_univ, col_ctrl = st.columns([1.05, 2.25], gap="medium")
+    with col_univ:
+        _render_compact_universe()
+    with col_ctrl:
+        user_weights = _render_weight_controls(orig_weights)
 
-    # Compute dynamic portfolio metrics immediately from user-adjusted weights
-    user_metrics = compute_portfolio_markowitz_pv(
-        weights=user_weights,
+    orig_metrics = compute_portfolio_markowitz_pv(
+        weights=orig_weights,
         mu_vec=mu_vec,
-        cov_mat_daily=cov_mat_daily,
+        cov_mat=cov_mat,
         initial_capital_bn=initial_capital_bn,
         horizon_years=horizon_years,
         discount_rate=discount_rate,
-        trading_days=trading_days,
+    )
+    user_metrics = compute_portfolio_markowitz_pv(
+        weights=user_weights,
+        mu_vec=mu_vec,
+        cov_mat=cov_mat,
+        initial_capital_bn=initial_capital_bn,
+        horizon_years=horizon_years,
+        discount_rate=discount_rate,
     )
 
-    # 3. Middle Row: Four Dynamic Portfolio KPI Cards
-    _render_kpi_cards(orig_metrics, user_metrics)
-
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+    _render_kpi_cards(orig_metrics, user_metrics)
+    st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
 
-    # 4. Lower Area: 2x2 Portfolio Visualizations
+    # 2x2 Visualization Grid
     r1_c1, r1_c2 = st.columns(2, gap="medium")
     with r1_c1:
-        with st.container(border=True):
-            fig_ef = _build_chart_frontier(
-                df_sim=mk_data["df_sim"],
-                df_ef=mk_data["df_efficient_frontier"],
-                orig_metrics=orig_metrics,
-                user_metrics=user_metrics,
-                discount_rate=discount_rate,
-            )
-            st.plotly_chart(fig_ef, use_container_width=True, key="sec03_chart_ef")
+        st.plotly_chart(
+            _build_chart_frontier(
+                df_sim, df_ef, orig_metrics, user_metrics, discount_rate
+            ),
+            use_container_width=True,
+        )
     with r1_c2:
-        with st.container(border=True):
-            fig_donut = _build_chart_allocation_donut(
-                user_weights=user_weights,
-                initial_capital_bn=initial_capital_bn,
-            )
-            st.plotly_chart(fig_donut, use_container_width=True, key="sec03_chart_donut")
+        st.plotly_chart(
+            _build_chart_allocation_donut(user_weights, initial_capital_bn),
+            use_container_width=True,
+        )
 
     r2_c1, r2_c2 = st.columns(2, gap="medium")
     with r2_c1:
-        with st.container(border=True):
-            fig_weights = _build_chart_weight_comparison(
-                orig_weights=orig_weights,
-                user_weights=user_weights,
-            )
-            st.plotly_chart(fig_weights, use_container_width=True, key="sec03_chart_weights")
+        st.plotly_chart(
+            _build_chart_weight_comparison(orig_weights, user_weights),
+            use_container_width=True,
+        )
     with r2_c2:
-        with st.container(border=True):
-            fig_pv = _build_chart_pv_and_fv(
-                orig_metrics=orig_metrics,
-                user_metrics=user_metrics,
-                initial_capital_bn=initial_capital_bn,
-            )
-            st.plotly_chart(fig_pv, use_container_width=True, key="sec03_chart_pv")
+        st.plotly_chart(
+            _build_chart_pv_and_fv(orig_metrics, user_metrics, initial_capital_bn),
+            use_container_width=True,
+        )
 
-    # 5. Lower Area: Portfolio Comparison Table & Investment Allocation Table
     _render_comparison_and_allocation_tables(
         orig_weights=orig_weights,
         user_weights=user_weights,
@@ -1097,12 +1109,11 @@ def render_page() -> None:
     )
 
 
-render = render_page
-
-
-def main() -> None:
-    render_page()
-
+# Entry-point aliases for pages/__init__.py compatibility
+render_section_03 = render_page_03
+render = render_page_03
+show = render_page_03
+main = render_page_03
 
 if __name__ == "__main__":
-    main()
+    render_page_03()
