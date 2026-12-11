@@ -1,117 +1,98 @@
-"""Main Streamlit entrypoint for Group 6 – MBA BUS520 Portfolio Dashboard."""
+"""Main Streamlit entry point for the Group 6 MBA BUS520 Investment Portfolio Dashboard.
+
+Provides clean sidebar navigation across all four dashboard sections:
+- 01 – Client Profile
+- 02 – Market & Company Analysis
+- 03 – Portfolio Optimization
+- 04 – Portfolio Monitoring
+"""
 
 import importlib
+import importlib.util
+from pathlib import Path
+import sys
+from typing import Dict, List
 import streamlit as st
 
-try:
-    import portfolio_config as _pc
-except ImportError:
-    _pc = None  # type: ignore[assignment]
+ROOT_DIR = Path(__file__).resolve().parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
 
-APPROVED_WEIGHTS = getattr(
-    _pc, "APPROVED_WEIGHTS", {"DHG": 0.587, "BMP": 0.232, "GMD": 0.181}
+from data_loader import (  # noqa: E402
+    APPROVED_WEIGHTS,
+    INITIAL_CAPITAL_VND,
+    TICKERS,
 )
-INITIAL_CAPITAL_VND = getattr(_pc, "INITIAL_CAPITAL_VND", 5_000_000_000)
+
+st.set_page_config(
+    page_title="Group 6 Investment Portfolio Dashboard",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 
-def inject_global_styles() -> None:
-    """Apply dashboard styling with preserved orange sidebar and scoped date-input CSS."""
+def _inject_global_app_styles() -> None:
+    """Configure sidebar and main layout styling."""
     st.markdown(
         """
         <style>
-        /* Orange Left Sidebar Theme */
-        [data-testid="stSidebar"] {
-            background: linear-gradient(180deg, #E65100 0%, #D84315 100%) !important;
+        [data-testid="stSidebarNav"] {
+            display: none;
         }
-        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
-        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] span,
-        [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
-        [data-testid="stSidebar"] [data-testid="stRadio"] label p {
-            color: #FFFFFF !important;
+        .block-container {
+            padding-top: 1.2rem;
+            padding-bottom: 2rem;
+            max-width: 1380px;
         }
-
-        /* Approved Investment Capital Card in Sidebar */
-        .sidebar-capital-card {
-            background: rgba(255, 255, 255, 0.14);
-            border: 1px solid rgba(255, 255, 255, 0.28);
-            border-radius: 10px;
+        .sidebar-brand {
+            background: linear-gradient(135deg, #0F2942 0%, #1B4F72 100%);
+            color: #FFFFFF;
             padding: 14px 16px;
-            margin-top: 12px;
-            margin-bottom: 12px;
-            color: #FFFFFF;
+            border-radius: 10px;
+            margin-bottom: 14px;
         }
-        .sidebar-capital-title {
-            font-size: 0.78rem;
-            font-weight: 700;
-            letter-spacing: 0.05em;
-            text-transform: uppercase;
-            color: rgba(255, 255, 255, 0.90);
-            margin-bottom: 4px;
-        }
-        .sidebar-capital-amount {
-            font-size: 1.32rem;
+        .sidebar-brand-title {
+            font-size: 15px;
             font-weight: 800;
+            letter-spacing: 0.3px;
+            margin: 0;
             color: #FFFFFF;
+        }
+        .sidebar-brand-sub {
+            font-size: 11.5px;
+            color: #CBD5E1;
+            margin-top: 3px;
+        }
+        .sidebar-mandate-card {
+            background: #F8FAFC;
+            border: 1px solid #E2E8F0;
+            border-radius: 10px;
+            padding: 12px 14px;
+            margin-top: 14px;
+            font-size: 12.5px;
+            color: #1E293B;
+        }
+        .sidebar-mandate-title {
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.4px;
+            color: #64748B;
             margin-bottom: 6px;
         }
-        .sidebar-capital-weights {
-            font-size: 0.80rem;
-            color: rgba(255, 255, 255, 0.95);
-            line-height: 1.45;
+        .sidebar-mandate-total {
+            font-size: 15px;
+            font-weight: 800;
+            color: #0F172A;
+            margin-bottom: 8px;
         }
-
-        /* Scoped st.date_input DOM Fix (Sidebar & Main Content) */
-        [data-testid="stSidebar"] [data-testid="stDateInput"] [data-testid="stWidgetLabel"],
-        [data-testid="stSidebar"] [data-testid="stDateInput"] [data-testid="stWidgetLabel"] p,
-        [data-testid="stSidebar"] [data-testid="stDateInput"] label,
-        [data-testid="stSidebar"] [data-testid="stDateInput"] label p {
-            color: #FFFFFF !important;
-        }
-
-        [data-testid="stDateInput"] [data-baseweb="input"],
-        [data-testid="stDateInput"] [data-baseweb="base-input"],
-        [data-testid="stDateInput"] > div > div {
-            background-color: #FFFFFF !important;
-            border: 1px solid #D1D5DB !important;
-            border-radius: 8px !important;
-            box-shadow: none !important;
-        }
-
-        [data-testid="stDateInput"] [data-baseweb="input"]:hover,
-        [data-testid="stDateInput"] [data-baseweb="base-input"]:hover {
-            border-color: #9CA3AF !important;
-        }
-
-        [data-testid="stDateInput"] [data-baseweb="input"]:focus-within,
-        [data-testid="stDateInput"] [data-baseweb="base-input"]:focus-within {
-            border-color: #E65100 !important;
-            box-shadow: 0 0 0 2px rgba(230, 81, 0, 0.16) !important;
-        }
-
-        [data-testid="stDateInput"] [data-baseweb="input"] input,
-        [data-testid="stDateInput"] [data-baseweb="base-input"] input,
-        [data-testid="stDateInput"] input {
-            background-color: #FFFFFF !important;
-            color: #252525 !important;
-            -webkit-text-fill-color: #252525 !important;
-            caret-color: #252525 !important;
-            color-scheme: light !important;
-            font-weight: 500 !important;
-        }
-
-        [data-testid="stDateInput"] input::placeholder,
-        [data-testid="stDateInput"] input::-webkit-input-placeholder {
-            color: #6B7280 !important;
-            -webkit-text-fill-color: #6B7280 !important;
-            opacity: 1 !important;
-        }
-
-        [data-testid="stDateInput"] [data-baseweb="input"] svg,
-        [data-testid="stDateInput"] [data-baseweb="base-input"] svg,
-        [data-testid="stDateInput"] svg,
-        [data-testid="stDateInput"] svg path {
-            color: #4B5563 !important;
-            fill: #4B5563 !important;
+        .sidebar-alloc-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 4px 0;
+            border-top: 1px solid #E2E8F0;
+            font-size: 12px;
         }
         </style>
         """,
@@ -119,85 +100,96 @@ def inject_global_styles() -> None:
     )
 
 
-def _render_section_module(candidate_modules: list[str]) -> None:
-    """Import and execute the requested section module without altering other sections."""
-    last_err: Exception | None = None
+def _render_section_module(candidate_modules: List[str]) -> None:
+    """Import and render the target section module without masking real import errors."""
+    existing_modules: List[str] = []
     for mod_name in candidate_modules:
         try:
-            mod = importlib.import_module(mod_name)
-            for fn_name in ("render_page", "render", "main", "show"):
-                fn = getattr(mod, fn_name, None)
-                if callable(fn):
-                    fn()
-                    return
-        except ModuleNotFoundError as exc:
-            last_err = exc
-            continue
-    if last_err is not None:
-        raise last_err
+            spec = importlib.util.find_spec(mod_name)
+        except ModuleNotFoundError:
+            spec = None
+        if spec is not None:
+            existing_modules.append(mod_name)
+
+    if not existing_modules:
+        st.error(
+            f"Section module file not found. Expected one of: {', '.join(candidate_modules)}."
+        )
+        return
+
+    target_mod_name = existing_modules[0]
+    try:
+        mod = importlib.import_module(target_mod_name)
+    except Exception as exc:
+        st.error(
+            f"Error while importing `{target_mod_name}`: {type(exc).__name__}: {exc}"
+        )
+        st.exception(exc)
+        return
+
+    if hasattr(mod, "render_page") and callable(mod.render_page):
+        mod.render_page()
+    elif hasattr(mod, "main") and callable(mod.main):
+        mod.main()
+    else:
+        importlib.reload(mod)
 
 
 def main() -> None:
-    st.set_page_config(
-        page_title="MBA BUS520 | Group 6 Portfolio Dashboard",
-        page_icon="📊",
-        layout="wide",
-        initial_sidebar_state="expanded",
-    )
-    inject_global_styles()
+    """Render sidebar navigation and active dashboard section."""
+    _inject_global_app_styles()
 
-    sections = {
-        "01. Executive Summary": [
+    sections: Dict[str, List[str]] = {
+        "01 – Client Profile": [
+            "pages.page_01_client_profile",
             "pages.page_01_executive_summary",
-            "pages.section_01",
-            "page_01_executive_summary",
         ],
-        "02. Industry & Peer Analysis": [
-            "pages.page_02_industry_analysis",
-            "pages.page_02_peer_comparison",
-            "pages.section_02",
+        "02 – Market & Company Analysis": [
+            "pages.page_02_market_company",
+            "pages.page_02_industry_comparison",
         ],
-        "03. Portfolio Optimization": [
+        "03 – Portfolio Optimization": [
             "pages.page_03_portfolio_optimization",
-            "pages.section_03",
-            "page_03_portfolio_optimization",
         ],
-        "04. Performance & Risk Monitoring": [
-            "pages.page_04_performance_monitoring",
+        "04 – Portfolio Monitoring": [
+            "pages.page_04_portfolio_monitoring",
             "pages.page_04_risk_monitoring",
-            "pages.section_04",
         ],
     }
 
     with st.sidebar:
-        st.markdown("## MBA BUS520 • Group 6")
-        st.caption("Vietnam Equity Portfolio Management Dashboard")
-        st.markdown("---")
+        st.markdown(
+            '<div class="sidebar-brand">'
+            '<div class="sidebar-brand-title">Group 6 Portfolio Advisory</div>'
+            '<div class="sidebar-brand-sub">MBA BUS520 &bull; Vietnam Equity Mandate</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
 
         selected_section = st.radio(
             "Dashboard Navigation",
             options=list(sections.keys()),
-            index=2,
-            key="main_nav_section",
+            index=0,
+            key="main_dashboard_navigation",
         )
 
-        st.markdown("---")
-        cap_bn = INITIAL_CAPITAL_VND / 1e9
-        w_dhg = APPROVED_WEIGHTS["DHG"] * 100.0
-        w_bmp = APPROVED_WEIGHTS["BMP"] * 100.0
-        w_gmd = APPROVED_WEIGHTS["GMD"] * 100.0
+        cap_bn = float(INITIAL_CAPITAL_VND) / 1e9
+        alloc_rows_html = []
+        for t in TICKERS:
+            w = float(APPROVED_WEIGHTS[t])
+            alloc_rows_html.append(
+                '<div class="sidebar-alloc-row">'
+                f'<span><strong>{t}</strong> ({w * 100.0:.1f}%)</span>'
+                f'<span>VND {w * cap_bn:,.3f} bn</span>'
+                '</div>'
+            )
+
         st.markdown(
-            f"""
-            <div class="sidebar-capital-card">
-                <div class="sidebar-capital-title">Approved Investment Capital</div>
-                <div class="sidebar-capital-amount">VND {cap_bn:,.2f} Billion</div>
-                <div class="sidebar-capital-weights">
-                    <strong>Approved Benchmark Weights:</strong><br/>
-                    DHG {w_dhg:.1f}% &bull; BMP {w_bmp:.1f}% &bull; GMD {w_gmd:.1f}%<br/>
-                    Horizon: 5 Years &bull; Hurdle: 11.0%
-                </div>
-            </div>
-            """,
+            '<div class="sidebar-mandate-card">'
+            '<div class="sidebar-mandate-title">Approved Investment Capital</div>'
+            f'<div class="sidebar-mandate-total">VND {cap_bn:,.3f} Billion</div>'
+            f'{"".join(alloc_rows_html)}'
+            '</div>',
             unsafe_allow_html=True,
         )
 
