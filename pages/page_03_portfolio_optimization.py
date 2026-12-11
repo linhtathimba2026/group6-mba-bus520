@@ -1,14 +1,14 @@
-"""Section 03 – Interactive Markowitz Portfolio Optimization Dashboard.
+"""Section 03 – Interactive Markowitz Portfolio Optimization & Historical Price Comparison.
 
 Single source of truth: DHG_BMP_GMD_Markowitz_PV.xlsx ('Efficient Frontier' sheet).
-Supports real-time portfolio weight rebalancing (DHG, BMP, GMD summing to 100%)
-and dynamically updates Expected Return, Portfolio Variance, Standard Deviation,
-Present Value (discounted at 11%), Projected Portfolio Value at Year 5,
-Comparison & Allocation tables, and a 2x2 visualization grid.
+Tab 1: Portfolio Optimization (real-time weight rebalancing, KPIs, 2x2 chart grid, tables).
+Tab 2: Historical Stock Price Comparison (5Y, 3Y, 1Y, 6M, 1M, Custom Range; Actual vs Normalized).
 """
 
+import datetime as dt
 import html
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -21,18 +21,18 @@ from data_loader import (
 )
 
 # -----------------------------------------------------------------------------
-# Domain Metadata & Institutional Palette
+# Domain Metadata & Institutional Palette (Task 2: JSC removed)
 # -----------------------------------------------------------------------------
 STOCK_UNIVERSE: List[Dict[str, str]] = [
     {
         "ticker": "DHG",
-        "company": "DHG Pharmaceutical JSC",
+        "company": "DHG Pharmaceutical",
         "industry": "Healthcare & Pharmaceuticals",
         "color": "#1B4F72",
     },
     {
         "ticker": "BMP",
-        "company": "Binh Minh Plastics JSC",
+        "company": "Binh Minh Plastics",
         "industry": "Construction Materials",
         "color": "#0D9488",
     },
@@ -58,12 +58,32 @@ DEFAULT_PCT_WEIGHTS: Dict[str, float] = {
     "GMD": round(APPROVED_WEIGHTS["GMD"] * 100.0, 2),
 }
 
+# Optimization-only session state keys (isolated from Historical tab)
 STATE_KEYS: Dict[str, str] = {
     "DHG": "sec03_w_dhg",
     "BMP": "sec03_w_bmp",
     "GMD": "sec03_w_gmd",
 }
 PREV_KEY = "sec03_prev_weights"
+
+# Historical-tab-only session state keys (isolated from Markowitz benchmark)
+HIST_PERIOD_KEY = "sec03_hist_period"
+HIST_MODE_KEY = "sec03_hist_view_mode"
+HIST_CUSTOM_RANGE_KEY = "sec03_hist_custom_dates"
+
+HIST_PERIOD_OPTIONS: List[str] = [
+    "5 Years (5Y)",
+    "3 Years (3Y)",
+    "1 Year (1Y)",
+    "6 Months (6M)",
+    "1 Month (1M)",
+    "Custom Date Range",
+]
+
+HIST_VIEW_MODES: List[str] = [
+    "Actual Stock Price (VND/share)",
+    "Normalized Price Performance (Base = 100)",
+]
 
 
 # -----------------------------------------------------------------------------
@@ -297,7 +317,7 @@ def _render_top_banner(
         '<div class="sec03-header">'
         "<div>"
         '<div class="sec03-title">SECTION 03 – MARKOWITZ PORTFOLIO OPTIMIZATION</div>'
-        '<div class="sec03-sub">Interactive Asset Allocation, Risk-Return Frontier &amp; Present Value Valuation</div>'
+        '<div class="sec03-sub">Interactive Asset Allocation, Risk-Return Frontier &amp; Historical Stock Price Comparison</div>'
         "</div>"
         '<div class="sec03-pills">'
         f'<span class="sec03-pill">Capital: VND {initial_capital_bn:,.0f} bn</span>'
@@ -311,7 +331,7 @@ def _render_top_banner(
 
 
 def _render_compact_universe() -> None:
-    """Render compact stock cards for DHG, BMP, and GMD."""
+    """Render compact stock cards for DHG, BMP, and GMD (without JSC)."""
     st.markdown(
         '<div class="sec03-section-label">Selected Investment Universe</div>',
         unsafe_allow_html=True,
@@ -372,7 +392,6 @@ def _render_weight_controls(orig_weights: Dict[str, float]) -> Dict[str, float]:
     w_gmd_pct = w_dec["GMD"] * 100.0
     total_pct = w_dhg_pct + w_bmp_pct + w_gmd_pct
 
-    # Visual stacked allocation bar
     bar_html = (
         '<div style="margin-top:2px;">'
         '<div style="display:flex;justify-content:space-between;font-size:11.5px;font-weight:700;color:#334155;margin-bottom:3px;">'
@@ -471,50 +490,102 @@ def _render_kpi_cards(
 
 
 # -----------------------------------------------------------------------------
-# 2x2 Portfolio Visualizations
+# 2x2 Portfolio Visualizations (Task 1: Redesigned Efficient Frontier Chart)
 # -----------------------------------------------------------------------------
 def _build_chart_frontier(
     df_sim: pd.DataFrame,
     df_ef: pd.DataFrame,
+    orig_weights: Dict[str, float],
+    user_weights: Dict[str, float],
     orig_metrics: Dict[str, float],
     user_metrics: Dict[str, float],
     discount_rate: float,
 ) -> go.Figure:
-    """Chart 1: Expected Return vs. Standard Deviation with Efficient Frontier."""
+    """Chart 1: Professional Risk-Return Efficient Frontier with clean layout & scaling."""
     fig = go.Figure()
 
+    all_x: List[float] = []
+    all_y: List[float] = []
+
+    # 1. Simulated feasible portfolios as subtle background points
     if not df_sim.empty:
+        sim_x = df_sim["Volatility"] * 100.0
+        sim_y = df_sim["Expected_Return"] * 100.0
+        all_x.extend(sim_x.tolist())
+        all_y.extend(sim_y.tolist())
+
+        sim_custom = np.column_stack(
+            [
+                df_sim["w_DHG"].to_numpy(dtype=float) * 100.0,
+                df_sim["w_BMP"].to_numpy(dtype=float) * 100.0,
+                df_sim["w_GMD"].to_numpy(dtype=float) * 100.0,
+            ]
+        )
         fig.add_trace(
             go.Scatter(
-                x=df_sim["Volatility"] * 100.0,
-                y=df_sim["Expected_Return"] * 100.0,
+                x=sim_x,
+                y=sim_y,
                 mode="markers",
-                name="Feasible Portfolios (Excel Sim)",
-                marker=dict(size=4.5, color="#CBD5E1", opacity=0.55),
+                name="Simulated Portfolios",
+                marker=dict(size=4, color="#CBD5E1", opacity=0.45),
+                customdata=sim_custom,
                 hovertemplate=(
-                    "Std. Dev: %{x:.2f}%<br>"
-                    "Expected Return: %{y:.2f}%<extra>Simulated</extra>"
+                    "<b>Feasible Portfolio (Sim)</b><br>"
+                    "Expected Return: %{y:.2f}%<br>"
+                    "Std. Deviation: %{x:.2f}%<br>"
+                    "Weights: DHG %{customdata[0]:.1f}% | BMP %{customdata[1]:.1f}% | GMD %{customdata[2]:.1f}%"
+                    "<extra></extra>"
                 ),
             )
         )
 
+    # 2. Analytical Efficient Frontier curve (distinct color & bold width)
     if not df_ef.empty:
+        ef_x = df_ef["Volatility"] * 100.0
+        ef_y = df_ef["Expected_Return"] * 100.0
+        all_x.extend(ef_x.tolist())
+        all_y.extend(ef_y.tolist())
+
+        ef_custom = np.column_stack(
+            [
+                df_ef["w_DHG"].to_numpy(dtype=float) * 100.0,
+                df_ef["w_BMP"].to_numpy(dtype=float) * 100.0,
+                df_ef["w_GMD"].to_numpy(dtype=float) * 100.0,
+            ]
+        )
         fig.add_trace(
             go.Scatter(
-                x=df_ef["Volatility"] * 100.0,
-                y=df_ef["Expected_Return"] * 100.0,
+                x=ef_x,
+                y=ef_y,
                 mode="lines",
                 name="Efficient Frontier",
-                line=dict(color=FRONTIER_COLOR, width=2.5),
+                line=dict(color=FRONTIER_COLOR, width=3.2),
+                customdata=ef_custom,
                 hovertemplate=(
-                    "Frontier Std. Dev: %{x:.2f}%<br>"
-                    "Frontier E(R): %{y:.2f}%<extra>Efficient Frontier</extra>"
+                    "<b>Efficient Frontier</b><br>"
+                    "Expected Return: %{y:.2f}%<br>"
+                    "Std. Deviation: %{x:.2f}%<br>"
+                    "Weights: DHG %{customdata[0]:.1f}% | BMP %{customdata[1]:.1f}% | GMD %{customdata[2]:.1f}%"
+                    "<extra></extra>"
                 ),
             )
         )
 
     orig_x = orig_metrics["Volatility"] * 100.0
     orig_y = orig_metrics["Expected_Return"] * 100.0
+    user_x = user_metrics["Volatility"] * 100.0
+    user_y = user_metrics["Expected_Return"] * 100.0
+    target_pct = discount_rate * 100.0
+
+    all_x.extend([orig_x, user_x])
+    all_y.extend([orig_y, user_y, target_pct])
+
+    # Avoid overlapping point labels when Original and Adjusted are close or identical
+    same_point = abs(orig_x - user_x) < 0.25 and abs(orig_y - user_y) < 0.35
+    orig_text_pos = "bottom right"
+    user_text_pos = "top left" if user_y >= orig_y else "bottom left"
+
+    # 3. Original Markowitz Selected Portfolio (Diamond marker)
     fig.add_trace(
         go.Scatter(
             x=[orig_x],
@@ -522,75 +593,110 @@ def _build_chart_frontier(
             mode="markers+text",
             name="Original Markowitz",
             text=["Original"],
-            textposition="bottom right",
+            textposition=orig_text_pos,
             textfont=dict(size=11, color=ORIG_COLOR, family="Arial"),
             marker=dict(
-                size=13,
+                size=14,
                 color=ORIG_COLOR,
                 symbol="diamond",
-                line=dict(color="#FFFFFF", width=1.5),
+                line=dict(color="#FFFFFF", width=1.8),
             ),
             hovertemplate=(
-                f"<b>Original Markowitz Portfolio</b><br>"
-                f"Std. Dev: {orig_x:.2f}%<br>"
-                f"Expected Return: {orig_y:.2f}%<extra></extra>"
+                "<b>Original Markowitz Portfolio</b><br>"
+                f"Expected Return: {orig_y:.2f}%<br>"
+                f"Std. Deviation: {orig_x:.2f}%<br>"
+                f"Weights: DHG {orig_weights['DHG']*100:.1f}% | "
+                f"BMP {orig_weights['BMP']*100:.1f}% | "
+                f"GMD {orig_weights['GMD']*100:.1f}%"
+                "<extra></extra>"
             ),
         )
     )
 
-    user_x = user_metrics["Volatility"] * 100.0
-    user_y = user_metrics["Expected_Return"] * 100.0
+    # 4. User-Adjusted Portfolio (Circle marker)
     fig.add_trace(
         go.Scatter(
             x=[user_x],
             y=[user_y],
-            mode="markers+text",
+            mode="markers" if same_point else "markers+text",
             name="User-Adjusted",
-            text=["Adjusted"],
-            textposition="top left",
+            text=None if same_point else ["Adjusted"],
+            textposition=user_text_pos,
             textfont=dict(size=11, color="#B45309", family="Arial"),
             marker=dict(
-                size=13,
+                size=12,
                 color=USER_COLOR,
                 symbol="circle",
-                line=dict(color="#FFFFFF", width=1.5),
+                line=dict(color="#FFFFFF", width=1.8),
             ),
             hovertemplate=(
-                f"<b>User-Adjusted Portfolio</b><br>"
-                f"Std. Dev: {user_x:.2f}%<br>"
-                f"Expected Return: {user_y:.2f}%<extra></extra>"
+                "<b>User-Adjusted Portfolio</b><br>"
+                f"Expected Return: {user_y:.2f}%<br>"
+                f"Std. Deviation: {user_x:.2f}%<br>"
+                f"Weights: DHG {user_weights['DHG']*100:.1f}% | "
+                f"BMP {user_weights['BMP']*100:.1f}% | "
+                f"GMD {user_weights['GMD']*100:.1f}%"
+                "<extra></extra>"
             ),
         )
     )
 
-    target_pct = discount_rate * 100.0
+    # 5. 11% Target Return reference line
     fig.add_hline(
         y=target_pct,
         line_dash="dash",
         line_color="#DC2626",
-        line_width=1.4,
+        line_width=1.5,
         annotation_text=f"Target Return ({target_pct:.1f}%)",
-        annotation_position="bottom right",
+        annotation_position="top right",
         annotation_font=dict(size=10.5, color="#DC2626"),
     )
+
+    # Data-driven axis limits with proportional padding (never forced 0-100%)
+    x_min_raw, x_max_raw = min(all_x), max(all_x)
+    y_min_raw, y_max_raw = min(all_y), max(all_y)
+    x_span = max(x_max_raw - x_min_raw, 2.0)
+    y_span = max(y_max_raw - y_min_raw, 4.0)
+
+    x_range = [max(0.0, x_min_raw - 0.14 * x_span), x_max_raw + 0.16 * x_span]
+    y_range = [y_min_raw - 0.14 * y_span, y_max_raw + 0.16 * y_span]
 
     fig.update_layout(
         title=dict(
             text="1. Expected Return vs. Standard Deviation",
-            font=dict(size=13.5, color="#0F172A"),
+            font=dict(size=14, color="#0F172A"),
             x=0.0,
+            xanchor="left",
+            y=0.97,
+            yanchor="top",
         ),
         xaxis=dict(
-            title="Annualized Standard Deviation (%)",
+            title=dict(
+                text="Annualized Standard Deviation (%)",
+                font=dict(size=11.5, color="#334155"),
+                standoff=8,
+            ),
+            range=x_range,
+            tickformat=".1f",
             ticksuffix="%",
+            tickfont=dict(size=10.5, color="#475569"),
             gridcolor="#F1F5F9",
             zeroline=False,
+            automargin=True,
         ),
         yaxis=dict(
-            title="Expected Annualized Return (%)",
+            title=dict(
+                text="Expected Annualized Return (%)",
+                font=dict(size=11.5, color="#334155"),
+                standoff=8,
+            ),
+            range=y_range,
+            tickformat=".1f",
             ticksuffix="%",
+            tickfont=dict(size=10.5, color="#475569"),
             gridcolor="#F1F5F9",
             zeroline=False,
+            automargin=True,
         ),
         legend=dict(
             orientation="h",
@@ -598,10 +704,12 @@ def _build_chart_frontier(
             y=1.02,
             xanchor="left",
             x=0.0,
-            font=dict(size=10.5),
+            font=dict(size=10.5, color="#1E293B"),
+            itemwidth=30,
+            bgcolor="rgba(255,255,255,0.85)",
         ),
-        height=315,
-        margin=dict(l=45, r=18, t=58, b=42),
+        height=365,
+        margin=dict(l=62, r=26, t=84, b=54),
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
     )
@@ -640,8 +748,10 @@ def _build_chart_allocation_donut(
     fig.update_layout(
         title=dict(
             text="2. User-Adjusted Portfolio Allocation",
-            font=dict(size=13.5, color="#0F172A"),
+            font=dict(size=14, color="#0F172A"),
             x=0.0,
+            y=0.97,
+            yanchor="top",
         ),
         annotations=[
             dict(
@@ -656,13 +766,13 @@ def _build_chart_allocation_donut(
         legend=dict(
             orientation="h",
             yanchor="bottom",
-            y=-0.12,
+            y=-0.10,
             xanchor="center",
             x=0.5,
             font=dict(size=11),
         ),
-        height=315,
-        margin=dict(l=20, r=20, t=52, b=36),
+        height=365,
+        margin=dict(l=24, r=24, t=72, b=44),
         paper_bgcolor="#FFFFFF",
     )
     return fig
@@ -717,8 +827,9 @@ def _build_chart_weight_comparison(
             range=[0, min(max_x, 118.0)],
             ticksuffix="%",
             gridcolor="#F1F5F9",
+            automargin=True,
         ),
-        yaxis=dict(title=""),
+        yaxis=dict(title="", automargin=True),
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -727,8 +838,8 @@ def _build_chart_weight_comparison(
             x=0.0,
             font=dict(size=10.5),
         ),
-        height=305,
-        margin=dict(l=45, r=28, t=55, b=40),
+        height=315,
+        margin=dict(l=48, r=28, t=64, b=44),
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
     )
@@ -798,11 +909,12 @@ def _build_chart_pv_and_fv(
             x=0.0,
         ),
         barmode="group",
-        xaxis=dict(title=""),
+        xaxis=dict(title="", automargin=True),
         yaxis=dict(
             title="Portfolio Value (VND billion)",
             range=[0, top_y],
             gridcolor="#F1F5F9",
+            automargin=True,
         ),
         legend=dict(
             orientation="h",
@@ -812,8 +924,8 @@ def _build_chart_pv_and_fv(
             x=0.0,
             font=dict(size=10.5),
         ),
-        height=305,
-        margin=dict(l=48, r=18, t=55, b=40),
+        height=315,
+        margin=dict(l=54, r=20, t=64, b=44),
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
     )
@@ -895,7 +1007,7 @@ def _render_comparison_and_allocation_tables(
                 "_sentiment": "higher",
             },
             {
-                "Metric": "Portfolio Variance",
+                "Metric": "Portfolio Variance (Annualized)",
                 "Original": _fmt_pct(orig_metrics["Variance"], 2),
                 "Adjusted": _fmt_pct(user_metrics["Variance"], 2),
                 "Difference": _fmt_pct(
@@ -907,7 +1019,7 @@ def _render_comparison_and_allocation_tables(
                 "_sentiment": "lower",
             },
             {
-                "Metric": "Standard Deviation",
+                "Metric": "Standard Deviation (Annualized)",
                 "Original": _fmt_pct(orig_metrics["Volatility"], 2),
                 "Adjusted": _fmt_pct(user_metrics["Volatility"], 2),
                 "Difference": _fmt_pct(
@@ -1027,10 +1139,306 @@ def _render_comparison_and_allocation_tables(
 
 
 # -----------------------------------------------------------------------------
+# Tab 2: Historical Stock Price Comparison (Tasks 3 & 4)
+# -----------------------------------------------------------------------------
+def _filter_historical_prices(
+    df_prices: pd.DataFrame,
+    period_choice: str,
+    custom_range: Tuple[dt.date, dt.date],
+) -> Tuple[pd.DataFrame, pd.Timestamp, pd.Timestamp, str]:
+    """Slice historical prices by period without altering or fabricating observations."""
+    min_ts: pd.Timestamp = df_prices["Date"].min()
+    max_ts: pd.Timestamp = df_prices["Date"].max()
+    limitation_note = ""
+
+    if period_choice == "5 Years (5Y)":
+        target_start = max_ts - pd.DateOffset(years=5)
+        if target_start < min_ts:
+            limitation_note = (
+                f"Requested 5Y start ({target_start.strftime('%Y-%m-%d')}) precedes earliest "
+                f"workbook observation; displaying full available history from {min_ts.strftime('%Y-%m-%d')}."
+            )
+    elif period_choice == "3 Years (3Y)":
+        target_start = max_ts - pd.DateOffset(years=3)
+    elif period_choice == "1 Year (1Y)":
+        target_start = max_ts - pd.DateOffset(years=1)
+    elif period_choice == "6 Months (6M)":
+        target_start = max_ts - pd.DateOffset(months=6)
+    elif period_choice == "1 Month (1M)":
+        target_start = max_ts - pd.DateOffset(months=1)
+    else:
+        start_d, end_d = custom_range
+        target_start = pd.Timestamp(start_d)
+        max_ts = pd.Timestamp(end_d)
+
+    eff_start = max(target_start, min_ts)
+    df_sub = (
+        df_prices[(df_prices["Date"] >= eff_start) & (df_prices["Date"] <= max_ts)]
+        .sort_values("Date", ascending=True)
+        .reset_index(drop=True)
+    )
+    return df_sub, eff_start, max_ts, limitation_note
+
+
+def _build_historical_price_chart(
+    df_sub: pd.DataFrame,
+    view_mode: str,
+) -> go.Figure:
+    """Build interactive historical price or Base-100 normalized line chart."""
+    is_normalized = view_mode.startswith("Normalized")
+    fig = go.Figure()
+
+    for t in TICKERS:
+        valid_t = df_sub[["Date", t]].dropna().sort_values("Date")
+        if valid_t.empty:
+            continue
+
+        start_px = float(valid_t[t].iloc[0])
+        actual_vals = valid_t[t].to_numpy(dtype=float)
+        norm_vals = (actual_vals / start_px) * 100.0 if start_px > 0 else actual_vals
+
+        y_vals = norm_vals if is_normalized else actual_vals
+        custom_data = np.column_stack([actual_vals, norm_vals])
+
+        fig.add_trace(
+            go.Scatter(
+                x=valid_t["Date"],
+                y=y_vals,
+                mode="lines",
+                name=f"{t} ({COMPANY_NAME_MAP[t]})",
+                connectgaps=False,
+                line=dict(color=COLOR_MAP[t], width=2.4),
+                customdata=custom_data,
+                hovertemplate=(
+                    f"<b>{t} – {COMPANY_NAME_MAP[t]}</b><br>"
+                    "Trading Date: %{x|%Y-%m-%d}<br>"
+                    "Closing Price: VND %{customdata[0]:,.0f}/share<br>"
+                    "Normalized Index: %{customdata[1]:.2f}"
+                    "<extra></extra>"
+                ),
+            )
+        )
+
+    if is_normalized:
+        fig.add_hline(
+            y=100.0,
+            line_dash="dot",
+            line_color="#64748B",
+            line_width=1.3,
+            annotation_text="Base = 100 (First Trading Date)",
+            annotation_position="top left",
+            annotation_font=dict(size=10, color="#475569"),
+        )
+
+    chart_title = (
+        "Normalized Price Performance (First Trading Date = 100)"
+        if is_normalized
+        else "Historical Closing Stock Price (VND/share)"
+    )
+    y_axis_title = (
+        "Normalized Price Index (Base = 100)"
+        if is_normalized
+        else "Stock Price (VND/share)"
+    )
+
+    fig.update_layout(
+        title=dict(
+            text=chart_title,
+            font=dict(size=14, color="#0F172A"),
+            x=0.0,
+            y=0.97,
+            yanchor="top",
+        ),
+        xaxis=dict(
+            title=dict(
+                text="Trading Date",
+                font=dict(size=11.5, color="#334155"),
+                standoff=8,
+            ),
+            tickformat="%Y-%m-%d",
+            tickfont=dict(size=10.5, color="#475569"),
+            gridcolor="#F1F5F9",
+            automargin=True,
+        ),
+        yaxis=dict(
+            title=dict(
+                text=y_axis_title,
+                font=dict(size=11.5, color="#334155"),
+                standoff=8,
+            ),
+            tickformat=",.1f" if is_normalized else ",.0f",
+            tickfont=dict(size=10.5, color="#475569"),
+            gridcolor="#F1F5F9",
+            automargin=True,
+        ),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="left",
+            x=0.0,
+            font=dict(size=11, color="#1E293B"),
+        ),
+        hovermode="x unified",
+        height=400,
+        margin=dict(l=64, r=24, t=78, b=52),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+    )
+    return fig
+
+
+def _render_historical_summary_table(df_sub: pd.DataFrame) -> None:
+    """Render compact Historical Performance Summary table from first/last valid observations."""
+    st.markdown(
+        '<div class="sec03-section-label">Historical Price Performance Summary (Selected Period)</div>',
+        unsafe_allow_html=True,
+    )
+
+    body_html = ""
+    for t in TICKERS:
+        valid_t = df_sub[["Date", t]].dropna().sort_values("Date")
+        col = COLOR_MAP[t]
+        if valid_t.empty:
+            body_html += (
+                "<tr>"
+                f"<td><span style='font-weight:800;color:{col};'>{html.escape(t)}</span></td>"
+                "<td>N/A</td><td>N/A</td><td>N/A</td><td>N/A</td><td>N/A</td>"
+                "</tr>"
+            )
+            continue
+
+        start_dt = valid_t["Date"].iloc[0].strftime("%Y-%m-%d")
+        end_dt = valid_t["Date"].iloc[-1].strftime("%Y-%m-%d")
+        start_px = float(valid_t[t].iloc[0])
+        latest_px = float(valid_t[t].iloc[-1])
+        chg_vnd = latest_px - start_px
+        chg_pct = ((latest_px / start_px) - 1.0) * 100.0 if start_px > 0 else 0.0
+
+        chg_color = _delta_badge_color(chg_vnd, higher_is_better=True)
+        sign_vnd = "+" if chg_vnd > 0 else ("-" if chg_vnd < 0 else "")
+        chg_vnd_str = f"{sign_vnd}VND {abs(chg_vnd):,.0f}"
+        chg_pct_str = f"{chg_pct:+.2f}%" if abs(chg_pct) >= 5e-4 else "0.00%"
+
+        body_html += (
+            "<tr>"
+            f"<td><span style='font-weight:800;color:{col};'>{html.escape(t)}</span> "
+            f"<span style='color:#64748B;font-size:11.5px;'>({html.escape(COMPANY_NAME_MAP[t])})</span></td>"
+            f"<td>{start_dt} &rarr; {end_dt} ({len(valid_t):,} obs)</td>"
+            f"<td>VND {start_px:,.0f}</td>"
+            f"<td>VND {latest_px:,.0f}</td>"
+            f"<td style='font-weight:700;color:{chg_color};'>{html.escape(chg_vnd_str)}</td>"
+            f"<td style='font-weight:700;color:{chg_color};'>{html.escape(chg_pct_str)}</td>"
+            "</tr>"
+        )
+
+    table_html = (
+        '<table class="sec03-table">'
+        "<thead><tr>"
+        "<th>Stock</th>"
+        "<th>Observed Window</th>"
+        "<th>Starting Price</th>"
+        "<th>Latest Price</th>"
+        "<th>Price Change (VND)</th>"
+        "<th>Price Change (%)</th>"
+        "</tr></thead>"
+        f"<tbody>{body_html}</tbody>"
+        "</table>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+
+
+def _render_historical_comparison_tab(
+    df_prices: pd.DataFrame, price_meta: Dict[str, Any]
+) -> None:
+    """Render Tab 2: Historical Stock Price Comparison (isolated from Markowitz model)."""
+    if df_prices.empty:
+        st.warning(
+            "Historical price series could not be loaded from the Markowitz workbook."
+        )
+        return
+
+    min_date: dt.date = df_prices["Date"].min().date()
+    max_date: dt.date = df_prices["Date"].max().date()
+
+    if HIST_PERIOD_KEY not in st.session_state:
+        st.session_state[HIST_PERIOD_KEY] = "5 Years (5Y)"
+    if HIST_MODE_KEY not in st.session_state:
+        st.session_state[HIST_MODE_KEY] = "Actual Stock Price (VND/share)"
+    if HIST_CUSTOM_RANGE_KEY not in st.session_state:
+        st.session_state[HIST_CUSTOM_RANGE_KEY] = (min_date, max_date)
+
+    ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.25, 1.45, 1.3], gap="medium")
+    with ctrl_c1:
+        period_choice = st.selectbox(
+            "Historical Period",
+            options=HIST_PERIOD_OPTIONS,
+            key=HIST_PERIOD_KEY,
+        )
+    with ctrl_c2:
+        view_mode = st.selectbox(
+            "Price Series Viewing Mode",
+            options=HIST_VIEW_MODES,
+            key=HIST_MODE_KEY,
+        )
+    with ctrl_c3:
+        if period_choice == "Custom Date Range":
+            raw_custom = st.date_input(
+                "Custom Trading Date Range",
+                min_value=min_date,
+                max_value=max_date,
+                key=HIST_CUSTOM_RANGE_KEY,
+            )
+            if isinstance(raw_custom, tuple) and len(raw_custom) == 2:
+                custom_range = (min(raw_custom), max(raw_custom))
+            elif isinstance(raw_custom, dt.date):
+                custom_range = (raw_custom, max_date)
+            else:
+                custom_range = (min_date, max_date)
+        else:
+            st.markdown(
+                f"<div style='padding-top:26px;font-size:12px;color:#475569;'>"
+                f"Workbook Range: <b>{min_date}</b> to <b>{max_date}</b> "
+                f"({price_meta.get('trading_days', len(df_prices)):,} trading days)"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            custom_range = (min_date, max_date)
+
+    df_sub, eff_start, eff_end, limitation_note = _filter_historical_prices(
+        df_prices=df_prices,
+        period_choice=period_choice,
+        custom_range=custom_range,
+    )
+
+    if limitation_note:
+        st.info(limitation_note)
+
+    if df_sub.empty:
+        st.warning("No valid trading observations found within the selected date range.")
+        return
+
+    st.plotly_chart(
+        _build_historical_price_chart(df_sub=df_sub, view_mode=view_mode),
+        use_container_width=True,
+    )
+
+    _render_historical_summary_table(df_sub=df_sub)
+
+    st.caption(
+        f"Data Source: `{price_meta.get('source_file', 'DHG_BMP_GMD_Markowitz_PV.xlsx')}` "
+        f"(sheet `'{price_meta.get('sheet_name', 'Efficient Frontier')}'`) | "
+        f"Series: **{price_meta.get('price_type', 'Unadjusted Closing Price (VND/share)')}** "
+        f"(displayed window: `{eff_start.strftime('%Y-%m-%d')}` to `{eff_end.strftime('%Y-%m-%d')}`). "
+        "Calculations reflect capital price changes only and exclude cash/stock dividends (not Total Shareholder Return)."
+    )
+
+
+# -----------------------------------------------------------------------------
 # Main Page Entry Point
 # -----------------------------------------------------------------------------
 def render_page_03() -> None:
-    """Render Section 03 – Interactive Markowitz Portfolio Optimization Dashboard."""
+    """Render Section 03 – Portfolio Optimization & Historical Stock Price Comparison."""
     _inject_compact_styles()
     _init_weight_state()
 
@@ -1039,6 +1447,8 @@ def render_page_03() -> None:
     cov_mat = ef_bundle["cov_mat"]
     df_sim = ef_bundle["df_sim"]
     df_ef = ef_bundle["df_ef"]
+    df_prices = ef_bundle["df_prices"]
+    price_meta = ef_bundle["price_meta"]
     orig_weights = ef_bundle["orig_weights"]
     initial_capital_bn = float(ef_bundle["initial_capital_bn"])
     horizon_years = int(ef_bundle["horizon_years"])
@@ -1046,70 +1456,85 @@ def render_page_03() -> None:
 
     _render_top_banner(initial_capital_bn, horizon_years, discount_rate)
 
-    col_univ, col_ctrl = st.columns([1.05, 2.25], gap="medium")
-    with col_univ:
-        _render_compact_universe()
-    with col_ctrl:
-        user_weights = _render_weight_controls(orig_weights)
-
-    orig_metrics = compute_portfolio_markowitz_pv(
-        weights=orig_weights,
-        mu_vec=mu_vec,
-        cov_mat=cov_mat,
-        initial_capital_bn=initial_capital_bn,
-        horizon_years=horizon_years,
-        discount_rate=discount_rate,
-    )
-    user_metrics = compute_portfolio_markowitz_pv(
-        weights=user_weights,
-        mu_vec=mu_vec,
-        cov_mat=cov_mat,
-        initial_capital_bn=initial_capital_bn,
-        horizon_years=horizon_years,
-        discount_rate=discount_rate,
+    tab_opt, tab_hist = st.tabs(
+        ["Portfolio Optimization", "Historical Stock Price Comparison"]
     )
 
-    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
-    _render_kpi_cards(orig_metrics, user_metrics)
-    st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+    with tab_opt:
+        col_univ, col_ctrl = st.columns([1.05, 2.25], gap="medium")
+        with col_univ:
+            _render_compact_universe()
+        with col_ctrl:
+            user_weights = _render_weight_controls(orig_weights)
 
-    # 2x2 Visualization Grid
-    r1_c1, r1_c2 = st.columns(2, gap="medium")
-    with r1_c1:
-        st.plotly_chart(
-            _build_chart_frontier(
-                df_sim, df_ef, orig_metrics, user_metrics, discount_rate
-            ),
-            use_container_width=True,
+        orig_metrics = compute_portfolio_markowitz_pv(
+            weights=orig_weights,
+            mu_vec=mu_vec,
+            cov_mat=cov_mat,
+            initial_capital_bn=initial_capital_bn,
+            horizon_years=horizon_years,
+            discount_rate=discount_rate,
         )
-    with r1_c2:
-        st.plotly_chart(
-            _build_chart_allocation_donut(user_weights, initial_capital_bn),
-            use_container_width=True,
-        )
-
-    r2_c1, r2_c2 = st.columns(2, gap="medium")
-    with r2_c1:
-        st.plotly_chart(
-            _build_chart_weight_comparison(orig_weights, user_weights),
-            use_container_width=True,
-        )
-    with r2_c2:
-        st.plotly_chart(
-            _build_chart_pv_and_fv(orig_metrics, user_metrics, initial_capital_bn),
-            use_container_width=True,
+        user_metrics = compute_portfolio_markowitz_pv(
+            weights=user_weights,
+            mu_vec=mu_vec,
+            cov_mat=cov_mat,
+            initial_capital_bn=initial_capital_bn,
+            horizon_years=horizon_years,
+            discount_rate=discount_rate,
         )
 
-    _render_comparison_and_allocation_tables(
-        orig_weights=orig_weights,
-        user_weights=user_weights,
-        orig_metrics=orig_metrics,
-        user_metrics=user_metrics,
-        initial_capital_bn=initial_capital_bn,
-    )
+        st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+        _render_kpi_cards(orig_metrics, user_metrics)
+        st.markdown("<div style='height:10px;'></div>", unsafe_allow_html=True)
+
+        # 2x2 Visualization Grid
+        r1_c1, r1_c2 = st.columns(2, gap="medium")
+        with r1_c1:
+            st.plotly_chart(
+                _build_chart_frontier(
+                    df_sim=df_sim,
+                    df_ef=df_ef,
+                    orig_weights=orig_weights,
+                    user_weights=user_weights,
+                    orig_metrics=orig_metrics,
+                    user_metrics=user_metrics,
+                    discount_rate=discount_rate,
+                ),
+                use_container_width=True,
+            )
+        with r1_c2:
+            st.plotly_chart(
+                _build_chart_allocation_donut(user_weights, initial_capital_bn),
+                use_container_width=True,
+            )
+
+        r2_c1, r2_c2 = st.columns(2, gap="medium")
+        with r2_c1:
+            st.plotly_chart(
+                _build_chart_weight_comparison(orig_weights, user_weights),
+                use_container_width=True,
+            )
+        with r2_c2:
+            st.plotly_chart(
+                _build_chart_pv_and_fv(orig_metrics, user_metrics, initial_capital_bn),
+                use_container_width=True,
+            )
+
+        _render_comparison_and_allocation_tables(
+            orig_weights=orig_weights,
+            user_weights=user_weights,
+            orig_metrics=orig_metrics,
+            user_metrics=user_metrics,
+            initial_capital_bn=initial_capital_bn,
+        )
+
+    with tab_hist:
+        _render_historical_comparison_tab(df_prices=df_prices, price_meta=price_meta)
 
 
 # Entry-point aliases for pages/__init__.py compatibility
+render_page = render_page_03
 render_section_03 = render_page_03
 render = render_page_03
 show = render_page_03
