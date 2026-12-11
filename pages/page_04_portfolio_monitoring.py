@@ -1,12 +1,13 @@
 """Section 04 – Portfolio Monitoring, Risk Ratios & Scenario Analysis.
 
-Tracks approved portfolio performance against VN-Index, stop-loss and drift status,
-standardized risk-adjusted performance ratios (Sharpe, Jensen's Alpha, Information Ratio,
-Treynor Ratio), and 5-year hypothetical scenario projections (2026–2031).
+Tracks approved portfolio performance against VN-Index (26 Oct 2026 – 04 Dec 2026),
+stop-loss calibration and weight drift status, standardized risk-adjusted performance
+ratios (Sharpe, Jensen's Alpha, Information Ratio, Treynor Ratio), and 5-year
+hypothetical scenario projections (2026–2031).
 """
 
 import html
-from typing import Dict, List
+from typing import Any, Dict, List
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
@@ -15,12 +16,14 @@ import streamlit as st
 from data_loader import (
     APPROVED_WEIGHTS,
     INITIAL_CAPITAL_VND,
+    MONITORING_END_DATE,
+    MONITORING_START_DATE,
     RISK_FREE_RATE_ANNUAL,
     STOP_LOSS_THRESHOLDS,
     TICKERS,
     compute_performance_ratios,
     load_five_year_history,
-    load_monitoring_and_scenarios,
+    load_section04_data,
 )
 
 STOCK_COLORS: Dict[str, str] = {
@@ -82,7 +85,7 @@ def _inject_sec04_styles() -> None:
             color: #1E293B;
             text-transform: uppercase;
             letter-spacing: 0.45px;
-            margin: 14px 0 8px 0;
+            margin: 16px 0 8px 0;
         }
         .kpi-card {
             background: #FFFFFF;
@@ -148,6 +151,16 @@ def _inject_sec04_styles() -> None:
             font-weight: 700;
             display: inline-block;
         }
+        .status-warn {
+            background: #FEF3C7;
+            color: #92400E;
+            border: 1px solid #FCD34D;
+            padding: 3px 10px;
+            border-radius: 999px;
+            font-size: 11.5px;
+            font-weight: 700;
+            display: inline-block;
+        }
         .status-trigger {
             background: #FEE2E2;
             color: #991B1B;
@@ -189,29 +202,48 @@ def render_page() -> None:
     _inject_sec04_styles()
 
     try:
+        sec04_bundle = load_section04_data()
         df_hist, hist_meta = load_five_year_history()
-        mon_bundle = load_monitoring_and_scenarios()
     except Exception as exc:
-        st.error("Unable to load portfolio monitoring or historical workbook data.")
+        st.error("Unable to load Section 04 portfolio monitoring or ratio workbooks.")
         st.exception(exc)
         return
 
+    ratios_bundle: Dict[str, Any] = sec04_bundle["ratios"]
+    mon_bundle: Dict[str, Any] = sec04_bundle["monitoring"]
+
+    sim_metrics: Dict[str, Any] = ratios_bundle["metrics"]
     df_stop: pd.DataFrame = mon_bundle["df_stop"]
+    df_exec: pd.DataFrame = mon_bundle["df_exec"]
+    df_weekly: pd.DataFrame = mon_bundle["df_weekly"]
+    df_calib: pd.DataFrame = mon_bundle["df_calib"]
+    calib_by_ticker: Dict[str, Dict[str, Any]] = mon_bundle["calib_by_ticker"]
+    stop_thresholds: Dict[str, float] = mon_bundle.get(
+        "stop_loss_thresholds", dict(STOP_LOSS_THRESHOLDS)
+    )
+    weights: Dict[str, float] = mon_bundle.get("weights", dict(APPROVED_WEIGHTS))
     shares: Dict[str, float] = mon_bundle["shares"]
     residual_cash: float = float(mon_bundle["residual_cash"])
     df_bench: pd.DataFrame = mon_bundle["df_bench"]
     cagr_map: Dict[str, Dict[str, float]] = mon_bundle["cagr_map"]
     portfolio_cagrs: Dict[str, float] = mon_bundle["portfolio_cagrs"]
-    mon_source: str = mon_bundle.get("source_file", "LINH - STEP 4 UPDATE .xlsx")
-    hist_source: str = hist_meta.get("source_file", "4.4B CHÂU GỘP SHEET.xlsx")
+    scenario_projections: Dict[str, pd.DataFrame] = mon_bundle["scenario_projections"]
 
-    cap_vnd = float(INITIAL_CAPITAL_VND)
+    mon_source: str = mon_bundle.get("source_file", "LINH - STEP 4 UPDATE .xlsx")
+    ratios_source: str = ratios_bundle.get("source_file", "4.4B CHÂU ĐÃ LÀM LẠI.xlsx")
+    ratios_sheet: str = ratios_bundle.get("sheet_name", "4.4B")
+
+    cap_vnd = float(mon_bundle.get("initial_capital_vnd", INITIAL_CAPITAL_VND))
     cap_bn = cap_vnd / 1e9
 
     latest_stop_row = df_stop.iloc[-1]
     first_stop_row = df_stop.iloc[0]
-    latest_mon_date_str = pd.to_datetime(latest_stop_row["DATE"]).strftime("%Y-%m-%d")
     start_mon_date_str = pd.to_datetime(first_stop_row["DATE"]).strftime("%Y-%m-%d")
+    latest_mon_date_str = pd.to_datetime(latest_stop_row["DATE"]).strftime("%Y-%m-%d")
+    window_label = (
+        f"{MONITORING_START_DATE.strftime('%d/%m/%Y')} – "
+        f"{MONITORING_END_DATE.strftime('%d/%m/%Y')}"
+    )
 
     latest_port_val_vnd = float(latest_stop_row["Portfolio_Value_VND"])
     latest_port_pnl_vnd = float(latest_stop_row["Portfolio_PnL_VND"])
@@ -221,56 +253,65 @@ def render_page() -> None:
     bench_end_date_str = pd.to_datetime(df_bench["Date"].iloc[-1]).strftime("%Y-%m-%d")
     bench_cum_ret = (float(df_bench["VNIndex_100"].iloc[-1]) - 100.0) / 100.0
     bench_port_norm_ret = (float(df_bench["Portfolio_100"].iloc[-1]) - 100.0) / 100.0
+    active_cum_spread = latest_port_ret - bench_cum_ret
 
     # Header Banner
     st.markdown(
         '<div class="sec04-header">'
         '<div>'
         '<div class="sec04-title">SECTION 04 – PORTFOLIO MONITORING, RISK RATIOS &amp; SCENARIO ANALYSIS</div>'
-        '<div class="sec04-sub">Live Position Tracking, Stop-Loss Controls, Risk-Adjusted Ratios &amp; 2026–2031 Hypothetical Projections</div>'
+        '<div class="sec04-sub">Live Position Tracking, Stop-Loss Calibration, Risk-Adjusted Ratios &amp; 2026–2031 Hypothetical Projections</div>'
         '</div>'
         '<div style="display:flex;flex-wrap:wrap;gap:7px;">'
-        f'<span class="sec04-pill">Latest Monitoring Date: {html.escape(latest_mon_date_str)}</span>'
+        f'<span class="sec04-pill">Monitoring Window: {html.escape(window_label)} ({len(df_stop)} days)</span>'
         f'<span class="sec04-pill">Capital: VND {cap_bn:,.3f} bn</span>'
         '</div>'
         '</div>',
         unsafe_allow_html=True,
     )
 
-    # A. Approved Portfolio Allocation
+    # A. Approved Portfolio Allocation & Lot Execution
     st.markdown(
-        '<div class="sec04-section-label">A. Approved Portfolio Allocation</div>',
+        '<div class="sec04-section-label">A. Approved Portfolio Allocation &amp; Lot Execution (26 Oct 2026)</div>',
         unsafe_allow_html=True,
+    )
+
+    exec_by_ticker = (
+        df_exec[df_exec["Stock"].isin(TICKERS)].set_index("Stock").to_dict(orient="index")
     )
 
     alloc_cols = st.columns(4, gap="medium")
     for col, t in zip(alloc_cols[:3], TICKERS):
-        w = float(APPROVED_WEIGHTS[t])
+        w = float(weights[t])
         alloc_bn = w * cap_bn
         t_color = STOCK_COLORS.get(t, "#1B4F72")
+        ex_info = exec_by_ticker.get(t, {})
+        exec_px = float(ex_info.get("Price on 26/10", float(first_stop_row[t]) * 1000.0))
+        exec_val = float(ex_info.get("Value", exec_px * shares.get(t, 0.0)))
         with col:
             st.markdown(
                 f'<div class="kpi-card" style="border-top:3px solid {t_color};">'
                 f'<div class="kpi-label">{html.escape(t)} &bull; {html.escape(STOCK_INDUSTRIES[t])}</div>'
                 f'<div class="kpi-val" style="color:{t_color};">{w * 100.0:.1f}% &ndash; VND {alloc_bn:,.3f} bn</div>'
-                f'<div class="kpi-sub">VND {w * cap_vnd:,.0f} &bull; {shares.get(t, 0):,.0f} shares executed</div>'
+                f'<div class="kpi-sub">{shares.get(t, 0):,.0f} shs @ VND {exec_px:,.0f} (VND {exec_val:,.0f})</div>'
                 '</div>',
                 unsafe_allow_html=True,
             )
 
+    invested_total_vnd = cap_vnd - residual_cash
     with alloc_cols[3]:
         st.markdown(
             '<div class="kpi-card" style="border-top:3px solid #15803D;">'
             '<div class="kpi-label">Total Approved Capital</div>'
             f'<div class="kpi-val" style="color:#15803D;">100.0% &ndash; VND {cap_bn:,.3f} bn</div>'
-            f'<div class="kpi-sub">VND {cap_vnd:,.0f} (Residual cash: VND {residual_cash:,.0f})</div>'
+            f'<div class="kpi-sub">Invested: VND {invested_total_vnd:,.0f} &bull; Cash: VND {residual_cash:,.0f}</div>'
             '</div>',
             unsafe_allow_html=True,
         )
 
     # B. Portfolio Performance Overview
     st.markdown(
-        '<div class="sec04-section-label">B. Portfolio Performance Overview</div>',
+        '<div class="sec04-section-label">B. Portfolio Performance Overview (26 Oct 2026 – 04 Dec 2026)</div>',
         unsafe_allow_html=True,
     )
 
@@ -300,9 +341,9 @@ def render_page() -> None:
     with perf_cols[2]:
         st.markdown(
             f'<div class="kpi-card" style="border-left:4px solid {ret_color};">'
-            '<div class="kpi-label">Portfolio Return (%)</div>'
+            '<div class="kpi-label">Portfolio Cumulative Return (%)</div>'
             f'<div class="kpi-val" style="color:{ret_color};">{html.escape(_fmt_signed_pct(latest_port_ret))}</div>'
-            f'<div class="kpi-sub">Normalized return (df_bench): {html.escape(_fmt_signed_pct(bench_port_norm_ret))}</div>'
+            f'<div class="kpi-sub">Normalized return (4.4 Benchmark): {html.escape(_fmt_signed_pct(bench_port_norm_ret))}</div>'
             '</div>',
             unsafe_allow_html=True,
         )
@@ -311,72 +352,30 @@ def render_page() -> None:
             f'<div class="kpi-card" style="border-left:4px solid {bench_color};">'
             '<div class="kpi-label">VN-Index Benchmark Return (%)</div>'
             f'<div class="kpi-val" style="color:{bench_color};">{html.escape(_fmt_signed_pct(bench_cum_ret))}</div>'
-            f'<div class="kpi-sub">Window: {html.escape(bench_start_date_str)} to {html.escape(bench_end_date_str)}</div>'
+            f'<div class="kpi-sub">Outperformance vs. VN-Index: {html.escape(_fmt_signed_pct(active_cum_spread))}</div>'
             '</div>',
             unsafe_allow_html=True,
         )
 
     # C. Portfolio Value & Benchmark Comparison
     st.markdown(
-        '<div class="sec04-section-label">C. Portfolio Value &amp; Benchmark Comparison (Base = 100)</div>',
+        '<div class="sec04-section-label">C. Portfolio Value &amp; Benchmark Comparison</div>',
         unsafe_allow_html=True,
     )
 
     chart_horizon = st.radio(
-        "Select Performance Comparison Horizon",
+        "Select Performance View",
         options=[
-            "5-Year Historical Period (4.4B Workbook)",
-            "Short-Term Monitoring Window (4.4 Benchmark Sheet)",
+            "Live Monitoring Window (26 Oct – 04 Dec 2026, Base = 100)",
+            "Weekly Portfolio Valuation & P&L Trajectory (VND bn)",
+            "5-Year Pre-Investment Historical Reference (2021–2026, Base = 100)",
         ],
         index=0,
         horizontal=True,
         key="sec04_perf_horizon",
     )
 
-    if chart_horizon.startswith("5-Year"):
-        hist_start_str = pd.to_datetime(hist_meta["start_date"]).strftime("%Y-%m-%d")
-        hist_end_str = pd.to_datetime(hist_meta["end_date"]).strftime("%Y-%m-%d")
-        hist_obs = int(hist_meta["obs_count"])
-
-        fig_perf = go.Figure()
-        fig_perf.add_trace(
-            go.Scatter(
-                x=df_hist["Date"],
-                y=df_hist["Portfolio_100"],
-                mode="lines",
-                name="Approved Portfolio (Base = 100)",
-                line=dict(color="#1B4F72", width=2.8),
-            )
-        )
-        fig_perf.add_trace(
-            go.Scatter(
-                x=df_hist["Date"],
-                y=df_hist["VNIndex_100"],
-                mode="lines",
-                name="VN-Index Benchmark (Base = 100)",
-                line=dict(color="#94A3B8", width=2.2, dash="dash"),
-            )
-        )
-        fig_perf.add_hline(y=100.0, line_dash="dot", line_color="#CBD5E1")
-        fig_perf.update_layout(
-            title=f"Approved Portfolio vs. VN-Index (5-Year History: {hist_start_str} to {hist_end_str})",
-            yaxis_title="Normalized Index (Base = 100)",
-            xaxis_title="Date",
-            height=410,
-            margin=dict(t=52, b=35, l=50, r=25),
-            legend=dict(
-                orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0
-            ),
-            hovermode="x unified",
-            plot_bgcolor="#FFFFFF",
-            paper_bgcolor="#FFFFFF",
-        )
-        st.plotly_chart(fig_perf, use_container_width=True)
-        st.caption(
-            f"Source: {hist_source} (Sheet '{hist_meta.get('sheet_name', '4.4B')}') | "
-            f"Date Range: {hist_start_str} to {hist_end_str} | Daily Return Observations: {hist_obs:,}."
-        )
-    else:
+    if chart_horizon.startswith("Live Monitoring"):
         fig_mon = go.Figure()
         fig_mon.add_trace(
             go.Scatter(
@@ -418,9 +417,101 @@ def render_page() -> None:
             f"Date Range: {bench_start_date_str} to {bench_end_date_str} | Trading Days: {len(df_bench)}."
         )
 
+    elif chart_horizon.startswith("Weekly Portfolio"):
+        fig_wk = go.Figure()
+        fig_wk.add_trace(
+            go.Scatter(
+                x=df_stop["DATE"],
+                y=df_stop["Portfolio_Value_VND"] / 1e9,
+                mode="lines",
+                name="Daily Portfolio Value (VND bn)",
+                line=dict(color="#93C5FD", width=1.8),
+            )
+        )
+        if not df_weekly.empty:
+            fig_wk.add_trace(
+                go.Scatter(
+                    x=df_weekly["Date"],
+                    y=df_weekly["Portfolio Value (VND)"] / 1e9,
+                    mode="lines+markers+text",
+                    name="Weekly Snapshot Value (VND bn)",
+                    line=dict(color="#1B4F72", width=2.8),
+                    marker=dict(size=8, color="#1B4F72"),
+                    text=[f"{v / 1e9:.3f}" for v in df_weekly["Portfolio Value (VND)"]],
+                    textposition="top center",
+                )
+            )
+        fig_wk.add_hline(
+            y=cap_bn,
+            line_dash="dot",
+            line_color="#64748B",
+            annotation_text=f"Initial Capital (VND {cap_bn:.2f} bn)",
+        )
+        fig_wk.update_layout(
+            title=f"Daily & Weekly Portfolio Valuation Trajectory ({start_mon_date_str} to {latest_mon_date_str})",
+            yaxis_title="Portfolio Value (VND Billion)",
+            xaxis_title="Date",
+            height=410,
+            margin=dict(t=52, b=35, l=50, r=25),
+            legend=dict(
+                orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0
+            ),
+            hovermode="x unified",
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_wk, use_container_width=True)
+        st.caption(
+            f"Source: {mon_source} (Sheet '4.2-4.3') | Includes VND {residual_cash:,.0f} uninvested residual cash."
+        )
+
+    else:
+        hist_start_str = pd.to_datetime(hist_meta["start_date"]).strftime("%Y-%m-%d")
+        hist_end_str = pd.to_datetime(hist_meta["end_date"]).strftime("%Y-%m-%d")
+        hist_obs = int(hist_meta["obs_count"])
+
+        fig_perf = go.Figure()
+        fig_perf.add_trace(
+            go.Scatter(
+                x=df_hist["Date"],
+                y=df_hist["Portfolio_100"],
+                mode="lines",
+                name="Approved Portfolio (Base = 100)",
+                line=dict(color="#1B4F72", width=2.8),
+            )
+        )
+        fig_perf.add_trace(
+            go.Scatter(
+                x=df_hist["Date"],
+                y=df_hist["VNIndex_100"],
+                mode="lines",
+                name="VN-Index Benchmark (Base = 100)",
+                line=dict(color="#94A3B8", width=2.2, dash="dash"),
+            )
+        )
+        fig_perf.add_hline(y=100.0, line_dash="dot", line_color="#CBD5E1")
+        fig_perf.update_layout(
+            title=f"Approved Portfolio vs. VN-Index (5-Year Pre-Investment History: {hist_start_str} to {hist_end_str})",
+            yaxis_title="Normalized Index (Base = 100)",
+            xaxis_title="Date",
+            height=410,
+            margin=dict(t=52, b=35, l=50, r=25),
+            legend=dict(
+                orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0.0
+            ),
+            hovermode="x unified",
+            plot_bgcolor="#FFFFFF",
+            paper_bgcolor="#FFFFFF",
+        )
+        st.plotly_chart(fig_perf, use_container_width=True)
+        st.caption(
+            f"Source: {ratios_source} (Sheet '{ratios_sheet}') | "
+            f"Date Range: {hist_start_str} to {hist_end_str} | Daily Return Observations: {hist_obs:,}."
+        )
+
     # D. Stop-Loss & Drift Monitoring
     st.markdown(
-        '<div class="sec04-section-label">D. Stop-Loss &amp; Drift Monitoring</div>',
+        '<div class="sec04-section-label">D. Stop-Loss &amp; Weight Drift Monitoring</div>',
         unsafe_allow_html=True,
     )
 
@@ -429,20 +520,26 @@ def render_page() -> None:
         entry_px = float(first_stop_row[t])
         latest_px = float(latest_stop_row[t])
         cum_chg = float(latest_stop_row[f"{t}_cum_chg"])
-        thresh = float(STOP_LOSS_THRESHOLDS[t])
+        thresh = float(stop_thresholds[t])
+        sl_price = float(latest_stop_row[f"{t}_sl_price"])
+        buffer_pct = (cum_chg - thresh) * 100.0
         raw_status = str(latest_stop_row[f"{t}_status"])
 
         triggered = ("TRIGGER" in raw_status.upper()) or (cum_chg <= thresh)
-        status_label = "Trigger Stop-Loss (Sell)" if triggered else "Safe – Hold"
-        status_cls = "status-trigger" if triggered else "status-safe"
-        chg_color = "#B91C1C" if cum_chg < 0 else "#15803D"
+        is_warning = (not triggered) and ("WARNING" in raw_status.upper())
+        if triggered:
+            status_label = "Stop-Loss Triggered (Sell)"
+            status_cls = "status-trigger"
+        elif is_warning:
+            status_label = "Warning (Near Threshold)"
+            status_cls = "status-warn"
+        else:
+            status_label = "Safe – Hold"
+            status_cls = "status-safe"
 
-        qty = float(shares.get(t, 0.0))
-        latest_pos_val = latest_px * 1000.0 * qty
-        target_w = float(APPROVED_WEIGHTS[t])
-        actual_w = (
-            latest_pos_val / latest_port_val_vnd if latest_port_val_vnd > 0 else 0.0
-        )
+        chg_color = "#B91C1C" if cum_chg < 0 else "#15803D"
+        target_w = float(weights[t])
+        actual_w = float(latest_stop_row[f"{t}_actual_weight"])
         drift_pct = (actual_w - target_w) * 100.0
 
         stop_rows_html.append(
@@ -451,8 +548,9 @@ def render_page() -> None:
             f"<td style='text-align:right;'>{entry_px:,.2f}</td>"
             f"<td style='text-align:right;font-weight:700;'>{latest_px:,.2f}</td>"
             f"<td style='text-align:right;font-weight:700;color:{chg_color};'>{html.escape(_fmt_signed_pct(cum_chg))}</td>"
-            f"<td style='text-align:right;font-weight:600;'>{thresh * 100.0:.1f}%</td>"
-            f"<td style='text-align:right;'>{target_w * 100.0:.1f}% &rarr; {actual_w * 100.0:.1f}% ({drift_pct:+.2f}%)</td>"
+            f"<td style='text-align:right;font-weight:600;'>{thresh * 100.0:.1f}% ({sl_price:,.2f})</td>"
+            f"<td style='text-align:right;'>{buffer_pct:+.2f}%</td>"
+            f"<td style='text-align:right;'>{target_w * 100.0:.1f}% &rarr; {actual_w * 100.0:.2f}% ({drift_pct:+.2f}%)</td>"
             f"<td><span class='{status_cls}'>{html.escape(status_label)}</span></td>"
             "</tr>"
         )
@@ -461,11 +559,12 @@ def render_page() -> None:
         '<table class="sec04-table">'
         "<thead><tr>"
         "<th>Stock</th>"
-        f"<th style='text-align:right;'>Entry Price ({html.escape(start_mon_date_str)}, k VND)</th>"
-        f"<th style='text-align:right;'>Latest Price ({html.escape(latest_mon_date_str)}, k VND)</th>"
-        "<th style='text-align:right;'>Cumulative Change</th>"
-        "<th style='text-align:right;'>Stop-Loss Threshold</th>"
-        "<th style='text-align:right;'>Weight Drift (Target &rarr; Actual)</th>"
+        f"<th style='text-align:right;'>Entry ({html.escape(start_mon_date_str)}, k VND)</th>"
+        f"<th style='text-align:right;'>Latest ({html.escape(latest_mon_date_str)}, k VND)</th>"
+        "<th style='text-align:right;'>Cum. Return</th>"
+        "<th style='text-align:right;'>Stop-Loss (Price)</th>"
+        "<th style='text-align:right;'>Buffer to SL</th>"
+        "<th style='text-align:right;'>Equity Weight Drift</th>"
         "<th>Status</th>"
         "</tr></thead>"
         f"<tbody>{''.join(stop_rows_html)}</tbody>"
@@ -473,9 +572,34 @@ def render_page() -> None:
     )
     st.markdown(stop_table_html, unsafe_allow_html=True)
     st.caption(
-        f"Source: {mon_source} (Sheet '4.2-4.3'). Entry and latest prices are in thousands of VND per share as recorded in the workbook; "
-        f"residual uninvested cash is VND {residual_cash:,.0f}."
+        f"Source: {mon_source} (Sheet '4.2-4.3'). Prices are in thousands of VND/share; "
+        f"equity weights sum to 100.0% across holdings (uninvested residual cash: VND {residual_cash:,.0f})."
     )
+
+    with st.expander("View Stop-Loss Volatility Calibration & Risk Budget (1-Year Pre-Investment)"):
+        if not df_calib.empty:
+            calib_disp = pd.DataFrame(
+                {
+                    "Stock": df_calib["Stock"],
+                    "1Y Daily Stdev": df_calib["1Y Daily Stdev"].map(lambda x: f"{x * 100:.2f}%"),
+                    "10D Vol (1σ)": df_calib["10D Vol (1σ)"].map(lambda x: f"{x * 100:.2f}%"),
+                    "1.5σ": df_calib["1.5σ"].map(lambda x: f"{x * 100:.2f}%"),
+                    "2.0σ": df_calib["2σ"].map(lambda x: f"{x * 100:.2f}%"),
+                    "2.5σ": df_calib["2.5σ"].map(lambda x: f"{x * 100:.2f}%"),
+                    "Final Stop-Loss": df_calib["Final Stop-Loss"].map(lambda x: f"-{abs(x) * 100:.1f}%"),
+                    "Entry Price (k VND)": df_calib["Entry Price"].map(lambda x: f"{x:,.2f}"),
+                    "Stop-Loss Price (k VND)": df_calib["Stop-Loss Price"].map(lambda x: f"{x:,.2f}"),
+                    "Max Loss (VND)": df_calib["Max Loss (VND)"].map(lambda x: f"VND {x:,.0f}"),
+                    "Portfolio DD Contrib.": df_calib["Portfolio DD Contrib."].map(lambda x: f"{x * 100:.2f}%"),
+                }
+            )
+            st.dataframe(calib_disp, use_container_width=True, hide_index=True)
+            total_max_loss = float(df_calib["Max Loss (VND)"].sum())
+            total_dd_contrib = float(df_calib["Portfolio DD Contrib."].sum())
+            st.caption(
+                f"Combined Maximum Stop-Loss Drawdown Budget: VND {total_max_loss:,.0f} "
+                f"({total_dd_contrib * 100:.2f}% of invested equity)."
+            )
 
     # E. Risk-Adjusted Performance Ratios
     st.markdown(
@@ -483,13 +607,59 @@ def render_page() -> None:
         unsafe_allow_html=True,
     )
 
-    ratios = compute_performance_ratios(df_hist)
+    ratio_period_choice = st.radio(
+        "Select Ratio Evaluation Window",
+        options=[
+            "Live Simulation Period (26 Oct – 04 Dec 2026, 4.4B Workbook Exact)",
+            "5-Year Pre-Investment Reference Period (2021–2026)",
+        ],
+        index=0,
+        horizontal=True,
+        key="sec04_ratio_window",
+    )
+
+    if ratio_period_choice.startswith("Live Simulation"):
+        ratios = {
+            "obs_count": int(sim_metrics["sim_obs"]),
+            "ann_rp": float(sim_metrics["ann_rp"]),
+            "ann_rm": float(sim_metrics["ann_rm"]),
+            "ann_vol_p": float(sim_metrics["ann_vol_p"]),
+            "ann_vol_m": float(sim_metrics["ann_vol_m"]),
+            "beta_p": float(sim_metrics["beta_p"]),
+            "beta_p_pre": float(sim_metrics["beta_p_pre"]),
+            "ann_te": float(sim_metrics["ann_te"]),
+            "sharpe_p": float(sim_metrics["sharpe_p"]),
+            "sharpe_m": float(sim_metrics["sharpe_m"]),
+            "treynor_p": float(sim_metrics["treynor_p"]),
+            "treynor_m": float(sim_metrics["treynor_m"]),
+            "jensens_alpha": float(sim_metrics["jensens_alpha"]),
+            "info_ratio": float(sim_metrics["info_ratio"]),
+        }
+        rf_pct = float(sim_metrics.get("rf_annual", RISK_FREE_RATE_ANNUAL)) * 100.0
+        ratio_caption = (
+            f"Source: {ratios_source} (Sheet '{ratios_sheet}') | Simulation Window: "
+            f"{pd.to_datetime(sim_metrics['sim_start_date']).strftime('%Y-%m-%d')} to "
+            f"{pd.to_datetime(sim_metrics['sim_end_date']).strftime('%Y-%m-%d')} "
+            f"(N = {ratios['obs_count']} daily return observations; Jensen's Alpha uses pre-investment "
+            f"portfolio Beta βp,pre = {ratios['beta_p_pre']:.3f})."
+        )
+    else:
+        ratios = compute_performance_ratios(
+            df_hist, beta_pre=float(sim_metrics["beta_p_pre"])
+        )
+        rf_pct = float(RISK_FREE_RATE_ANNUAL) * 100.0
+        ratio_caption = (
+            f"Source: {ratios_source} (Sheet '{ratios_sheet}') | Pre-Investment Window: "
+            f"{pd.to_datetime(sim_metrics['pre_start_date']).strftime('%Y-%m-%d')} to "
+            f"{pd.to_datetime(sim_metrics['pre_end_date']).strftime('%Y-%m-%d')} "
+            f"(N = {int(ratios.get('obs_count', 0)):,} daily return observations)."
+        )
+
     if not ratios:
         st.warning(
             "Insufficient return observations to compute risk-adjusted performance ratios."
         )
     else:
-        rf_pct = float(RISK_FREE_RATE_ANNUAL) * 100.0
         obs_cnt = int(ratios["obs_count"])
 
         r_cols = st.columns(4, gap="medium")
@@ -498,7 +668,7 @@ def render_page() -> None:
                 '<div class="kpi-card" style="border-top:3px solid #1B4F72;">'
                 '<div class="kpi-label">1. Sharpe Ratio</div>'
                 f'<div class="kpi-val">{ratios["sharpe_p"]:.3f}</div>'
-                f'<div class="kpi-sub">Excess return per unit total vol &bull; VN-Index: {ratios["sharpe_m"]:.3f}</div>'
+                f'<div class="kpi-sub">Excess return / total vol &bull; VN-Index: {ratios["sharpe_m"]:.3f}</div>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -507,7 +677,7 @@ def render_page() -> None:
                 '<div class="kpi-card" style="border-top:3px solid #0D9488;">'
                 '<div class="kpi-label">2. Jensen&#39;s Alpha (Annualized)</div>'
                 f'<div class="kpi-val">{html.escape(_fmt_signed_pct(ratios["jensens_alpha"]))}</div>'
-                '<div class="kpi-sub">CAPM risk-adjusted excess return (%/yr)</div>'
+                f'<div class="kpi-sub">CAPM excess return (&beta;<sub>pre</sub> = {ratios["beta_p_pre"]:.3f})</div>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -516,7 +686,7 @@ def render_page() -> None:
                 '<div class="kpi-card" style="border-top:3px solid #D97706;">'
                 '<div class="kpi-label">3. Information Ratio</div>'
                 f'<div class="kpi-val">{ratios["info_ratio"]:.3f}</div>'
-                f'<div class="kpi-sub">Active return ({_fmt_signed_pct(ratios["ann_rp"] - ratios["ann_rm"])}) / Tracking Error</div>'
+                f'<div class="kpi-sub">Active return ({_fmt_signed_pct(ratios["ann_rp"] - ratios["ann_rm"])}) / TE</div>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -525,7 +695,7 @@ def render_page() -> None:
                 '<div class="kpi-card" style="border-top:3px solid #0F766E;">'
                 '<div class="kpi-label">4. Treynor Ratio</div>'
                 f'<div class="kpi-val">{ratios["treynor_p"] * 100.0:.2f}%</div>'
-                f'<div class="kpi-sub">Excess return per unit Beta &bull; VN-Index: {ratios["treynor_m"] * 100.0:.2f}%</div>'
+                f'<div class="kpi-sub">Excess return / Beta &bull; VN-Index: {ratios["treynor_m"] * 100.0:.2f}%</div>'
                 '</div>',
                 unsafe_allow_html=True,
             )
@@ -534,7 +704,7 @@ def render_page() -> None:
 
         sup_cols = st.columns(6, gap="small")
         supporting_items = [
-            ("Portfolio Beta", f"{ratios['beta_p']:.3f}"),
+            ("Portfolio Beta (βp)", f"{ratios['beta_p']:.3f}"),
             ("Ann. Portfolio Vol", f"{ratios['ann_vol_p'] * 100.0:.2f}%"),
             ("Ann. Benchmark Vol", f"{ratios['ann_vol_m'] * 100.0:.2f}%"),
             ("Tracking Error (Ann.)", f"{ratios['ann_te'] * 100.0:.2f}%"),
@@ -550,6 +720,7 @@ def render_page() -> None:
                     '</div>',
                     unsafe_allow_html=True,
                 )
+        st.caption(ratio_caption)
 
     # F. 5-Year Scenario Analysis (2026–2031)
     st.markdown(
@@ -575,11 +746,10 @@ def render_page() -> None:
         key="sec04_selected_scenario",
     )
 
-    proj_horizon = 5
-    years_axis = [2026 + yr for yr in range(proj_horizon + 1)]
-
+    df_proj_sel = scenario_projections[selected_scenario]
+    years_axis = df_proj_sel["YEAR"].tolist()
     sel_port_cagr = float(portfolio_cagrs[selected_scenario])
-    sel_port_2031_vnd = cap_vnd * ((1.0 + sel_port_cagr) ** proj_horizon)
+    sel_port_2031_vnd = float(df_proj_sel["Portfolio (VND)"].iloc[-1])
     sel_port_gain_vnd = sel_port_2031_vnd - cap_vnd
 
     has_vnindex_scen = "VN-INDEX" in cagr_map
@@ -587,7 +757,7 @@ def render_page() -> None:
         float(cagr_map["VN-INDEX"][selected_scenario]) if has_vnindex_scen else np.nan
     )
     sel_vni_2031_vnd = (
-        cap_vnd * ((1.0 + sel_vni_cagr) ** proj_horizon) if has_vnindex_scen else np.nan
+        float(df_proj_sel["VN-Index (VND)"].iloc[-1]) if has_vnindex_scen else np.nan
     )
 
     sc_cols = st.columns(4, gap="medium")
@@ -641,9 +811,7 @@ def render_page() -> None:
             )
 
     # 5-Year Projected Wealth Chart (2026–2031)
-    port_wealth_path_bn = [
-        cap_bn * ((1.0 + sel_port_cagr) ** yr) for yr in range(proj_horizon + 1)
-    ]
+    port_wealth_path_bn = (df_proj_sel["Portfolio (VND)"] / 1e9).tolist()
 
     fig_scen = go.Figure()
     fig_scen.add_trace(
@@ -660,9 +828,7 @@ def render_page() -> None:
     )
 
     if has_vnindex_scen:
-        vni_wealth_path_bn = [
-            cap_bn * ((1.0 + sel_vni_cagr) ** yr) for yr in range(proj_horizon + 1)
-        ]
+        vni_wealth_path_bn = (df_proj_sel["VN-Index (VND)"] / 1e9).tolist()
         fig_scen.add_trace(
             go.Scatter(
                 x=years_axis,
@@ -694,8 +860,9 @@ def render_page() -> None:
     # Scenario Summary Comparison Table across Bear, Base, Bull
     scen_summary_rows: List[Dict[str, str]] = []
     for sc_name in scenario_names:
+        df_sc_item = scenario_projections[sc_name]
         p_cagr = float(portfolio_cagrs[sc_name])
-        p_2031_bn = cap_bn * ((1.0 + p_cagr) ** proj_horizon)
+        p_2031_bn = float(df_sc_item["Portfolio (VND)"].iloc[-1]) / 1e9
         p_gain_bn = p_2031_bn - cap_bn
         row_entry: Dict[str, str] = {
             "Scenario (2026–2031 Hypothetical)": sc_name,
@@ -708,7 +875,7 @@ def render_page() -> None:
         }
         if has_vnindex_scen:
             v_cagr = float(cagr_map["VN-INDEX"][sc_name])
-            v_2031_bn = cap_bn * ((1.0 + v_cagr) ** proj_horizon)
+            v_2031_bn = float(df_sc_item["VN-Index (VND)"].iloc[-1]) / 1e9
             row_entry["VN-Index CAGR"] = f"{v_cagr * 100.0:.2f}%"
             row_entry["VN-Index 2031 Value (VND bn)"] = f"VND {v_2031_bn:,.3f} bn"
         scen_summary_rows.append(row_entry)
