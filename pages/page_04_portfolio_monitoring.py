@@ -944,11 +944,17 @@ def _infer_format_map(df: pd.DataFrame) -> dict[str, str]:
 # ==============================================================================
 def _filter_to_monitoring_window(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
     """
-    If `df` spans beyond the actual monitoring window (26/10/2026 – 04/12/2026),
-    slice strictly to the monitoring window while sorting chronologically ascending.
+    Slice `df` to the monitoring window (26/10/2026 – 04/12/2026) and sort chronologically ascending,
+    preserving any explicit initial/start baseline row.
     """
     work = df.copy()
+    raw_str = work[date_col].astype(str).str.strip()
+    is_init_label = raw_str.str.lower().str.contains(r"\b(?:init|initial|start|base|week\s*0)\b", regex=True, na=False)
+
     work["_ts"] = _parse_dates_chronological(work[date_col])
+    if is_init_label.any():
+        work.loc[is_init_label & work["_ts"].isna(), "_ts"] = MONITOR_START_TS
+
     valid_ts = work["_ts"].notna()
     if valid_ts.any():
         work = work.loc[valid_ts].sort_values("_ts", ascending=True).reset_index(drop=True)
@@ -960,9 +966,20 @@ def _filter_to_monitoring_window(df: pd.DataFrame, date_col: str) -> pd.DataFram
 
 def _locate_performance_df(context: dict[str, Any]) -> pd.DataFrame:
     """
-    Locate the primary portfolio vs. VN-Index time series DataFrame for the actual
-    monitoring period (26/10/2026 – 04/12/2026).
+    Locate the primary portfolio vs. VN-Index time series DataFrame from the Excel
+    monitoring/benchmark sheet (`mon_raw` / `sec04_raw`) first, falling back to `df_sim`
+    only if no dedicated monitoring benchmark series exists.
     """
+    # Priority 1: Explicit benchmark / weekly monitoring DataFrame from `load_monitoring_and_scenarios()`
+    for src in (context.get("_mon_raw"), context.get("_sec04_raw"), context):
+        if isinstance(src, dict):
+            df_direct = _pick_key(
+                src,
+                ["df_benchmark", "benchmark_df", "df_weekly", "weekly_df", "df_mon_weekly", "df_monitoring"],
+            )
+            if isinstance(df_direct, pd.DataFrame) and not df_direct.empty:
+                return df_direct
+
     candidates: list[tuple[int, int, pd.DataFrame]] = []
     for path, df in _all_dataframes(context, include_sim=True):
         if df.empty:
@@ -970,15 +987,22 @@ def _locate_performance_df(context: dict[str, Any]) -> pd.DataFrame:
         cols_l = " ".join(str(c).lower() for c in df.columns)
         path_l = path.lower()
         score = 0
+
+        # Strongly prefer actual monitoring/benchmark tables over theoretical `df_sim`
+        if any(k in path_l for k in ("benchmark", "weekly", "mon_raw", "monitoring")):
+            score += 8
+        if "df_sim" in path_l or "_ratios_raw" in path_l:
+            score -= 3
+
+        if any(k in cols_l for k in ("adjusted value", "portfolio value", "portfolio cumulative return")):
+            score += 6
         if "portfolio_100" in cols_l or "index_100" in cols_l:
-            score += 5
+            score += 4
         if "vnindex" in cols_l or "vn-index" in cols_l or "benchmark" in cols_l:
             score += 3
         if "portfolio" in cols_l:
             score += 2
         if "date" in cols_l or "week" in cols_l:
-            score += 2
-        if any(k in path_l for k in ("benchmark", "weekly", "sim", "monitor", "perf")):
             score += 2
 
         in_mon_window = 0
@@ -1000,7 +1024,7 @@ def _locate_performance_df(context: dict[str, Any]) -> pd.DataFrame:
 
     _, df_w = _find_best_dataframe(
         context,
-        key_candidates=["df_benchmark", "df_weekly", "df_sim", "weekly_df", "df_mon_weekly"],
+        key_candidates=["df_benchmark", "df_weekly", "weekly_df", "df_mon_weekly", "df_sim"],
         col_hints=["Date", "Portfolio", "VNINDEX", "Benchmark"],
         min_col_score=2,
         include_sim=True,
@@ -1008,13 +1032,16 @@ def _locate_performance_df(context: dict[str, Any]) -> pd.DataFrame:
     return df_w
 
 
-def _build_clean_performance_series(raw_df: pd.DataFrame) -> pd.DataFrame:
+def _build_clean_performance_series(
+    raw_df: pd.DataFrame, initial_capital: float = INITIAL_CAPITAL_VND
+) -> pd.DataFrame:
     """
     Construct the clean, chronologically sorted 4-column performance comparison series:
       - Date
       - Portfolio Index (Base = 100)
       - VN-Index Index (Base = 100)
       - Performance Difference
+    Preserves true cumulative returns from 26/10/2026 without erasing Week 1 / Day 1 moves.
     """
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
@@ -1028,83 +1055,111 @@ def _build_clean_performance_series(raw_df: pd.DataFrame) -> pd.DataFrame:
 
     p_100_col = _pick_col(
         work,
-        ["Portfolio_100_xl", "Portfolio Base 100", "Portfolio Index", "Portfolio_100", "portfolio_base100"],
+        ["Portfolio Base 100", "Portfolio Index", "Portfolio_100", "Portfolio_100_xl", "portfolio_base100"],
     )
     b_100_col = _pick_col(
         work,
-        ["Index_100_xl", "VN-Index Base 100", "VN-Index Index", "Benchmark Base 100", "VNINDEX_100", "benchmark_base100"],
+        ["VN-Index Base 100", "VN-Index Index", "Benchmark Base 100", "VNINDEX_100", "Index_100_xl", "benchmark_base100"],
     )
+    p_ret_col = _pick_col(
+        work,
+        ["Portfolio Cumulative Return", "Total Return", "Cumulative Return", "Portfolio Return"],
+    )
+    b_ret_col = _pick_col(
+        work,
+        ["Benchmark Cumulative Return", "VN-Index Cumulative Return", "Benchmark Return"],
+    )
+    p_val_col = _pick_col(work, ["Adjusted Value", "Portfolio Value", "portfolio_value", "NAV"])
+    b_val_col = _pick_col(work, ["VNINDEX", "VN-Index", "Benchmark Value", "vnindex_close"])
+
+    has_initial_anchor = True
 
     if p_100_col and b_100_col:
         work["Portfolio Index"] = pd.to_numeric(work[p_100_col], errors="coerce")
         work["VN-Index Index"] = pd.to_numeric(work[b_100_col], errors="coerce")
     else:
-        p_ret_col = _pick_col(
-            work,
-            ["Portfolio Cumulative Return", "Total Return", "Cumulative Return", "Portfolio Return"],
-        )
-        b_ret_col = _pick_col(
-            work,
-            ["Benchmark Cumulative Return", "VN-Index Cumulative Return", "Benchmark Return"],
-        )
-        p_daily_col = _pick_col(work, ["r_Portfolio", "port_ret", "Daily Portfolio Return"])
-        b_daily_col = _pick_col(work, ["r_VNIndex", "bench_ret", "Daily Benchmark Return"])
-        p_val_col = _pick_col(work, ["Adjusted Value", "Portfolio Value", "portfolio_value", "NAV"])
-        b_val_col = _pick_col(work, ["VNINDEX", "VN-Index", "Benchmark Value", "vnindex_close"])
-
-        if p_ret_col:
+        # Portfolio Index (Base = 100 from 26/10/2026 initial capital)
+        if p_val_col and initial_capital > ZERO_TOL:
+            s_pv = pd.to_numeric(work[p_val_col], errors="coerce")
+            first_pv = s_pv.dropna().iloc[0] if not s_pv.dropna().empty else initial_capital
+            # If first row is already ~5B, normalize to first_pv; otherwise anchor to initial_capital (5B)
+            anchor_pv = first_pv if abs(first_pv - initial_capital) <= 1.0 else initial_capital
+            work["Portfolio Index"] = 100.0 * (s_pv / anchor_pv)
+            if abs(first_pv - initial_capital) > 1.0:
+                has_initial_anchor = False
+        elif p_ret_col:
             s_pr = pd.to_numeric(work[p_ret_col], errors="coerce")
             if s_pr.dropna().abs().max() > 1.5:
                 s_pr = s_pr / 100.0
-            base_pr = s_pr.dropna().iloc[0] if not s_pr.dropna().empty else 0.0
-            work["Portfolio Index"] = 100.0 * (1.0 + s_pr) / (1.0 + base_pr)
-        elif p_daily_col:
-            s_pd = pd.to_numeric(work[p_daily_col], errors="coerce").fillna(0.0)
-            if s_pd.abs().max() > 0.5:
-                s_pd = s_pd / 100.0
-            work["Portfolio Index"] = 100.0 * (1.0 + s_pd).cumprod()
-        elif p_val_col:
-            s_pv = pd.to_numeric(work[p_val_col], errors="coerce")
-            base_pv = s_pv.dropna().iloc[0] if not s_pv.dropna().empty else np.nan
-            work["Portfolio Index"] = 100.0 * (s_pv / base_pv)
-        elif all(_pick_col(work, [f"r_{t}"]) is not None for t in APPROVED_STOCKS):
-            rp_weighted = sum(
-                APPROVED_WEIGHTS[t] * pd.to_numeric(work[_pick_col(work, [f"r_{t}"])], errors="coerce").fillna(0.0)
-                for t in APPROVED_STOCKS
-            )
-            work["Portfolio Index"] = 100.0 * (1.0 + rp_weighted).cumprod()
+            # `s_pr` is already cumulative return from 26/10/2026: do NOT divide by (1 + base_pr)
+            work["Portfolio Index"] = 100.0 * (1.0 + s_pr)
+            if not s_pr.dropna().empty and abs(float(s_pr.dropna().iloc[0])) > 1e-6:
+                has_initial_anchor = False
         else:
-            return pd.DataFrame()
+            p_daily_col = _pick_col(work, ["r_Portfolio", "port_ret", "Daily Portfolio Return"])
+            if p_daily_col:
+                s_pd = pd.to_numeric(work[p_daily_col], errors="coerce").fillna(0.0)
+                if s_pd.abs().max() > 0.5:
+                    s_pd = s_pd / 100.0
+                work["Portfolio Index"] = 100.0 * (1.0 + s_pd).cumprod()
+            elif all(_pick_col(work, [f"r_{t}"]) is not None for t in APPROVED_STOCKS):
+                rp_weighted = sum(
+                    APPROVED_WEIGHTS[t] * pd.to_numeric(work[_pick_col(work, [f"r_{t}"])], errors="coerce").fillna(0.0)
+                    for t in APPROVED_STOCKS
+                )
+                work["Portfolio Index"] = 100.0 * (1.0 + rp_weighted).cumprod()
+            else:
+                return pd.DataFrame()
 
+        # VN-Index Benchmark Index (Base = 100 from 26/10/2026)
         if b_ret_col:
             s_br = pd.to_numeric(work[b_ret_col], errors="coerce")
             if s_br.dropna().abs().max() > 1.5:
                 s_br = s_br / 100.0
-            base_br = s_br.dropna().iloc[0] if not s_br.dropna().empty else 0.0
-            work["VN-Index Index"] = 100.0 * (1.0 + s_br) / (1.0 + base_br)
-        elif b_daily_col:
-            s_bd = pd.to_numeric(work[b_daily_col], errors="coerce").fillna(0.0)
-            if s_bd.abs().max() > 0.5:
-                s_bd = s_bd / 100.0
-            work["VN-Index Index"] = 100.0 * (1.0 + s_bd).cumprod()
+            # `s_br` is already cumulative benchmark return from 26/10/2026
+            work["VN-Index Index"] = 100.0 * (1.0 + s_br)
         elif b_val_col:
             s_bv = pd.to_numeric(work[b_val_col], errors="coerce")
             base_bv = s_bv.dropna().iloc[0] if not s_bv.dropna().empty else np.nan
             work["VN-Index Index"] = 100.0 * (s_bv / base_bv)
         else:
-            return pd.DataFrame()
+            b_daily_col = _pick_col(work, ["r_VNIndex", "bench_ret", "Daily Benchmark Return"])
+            if b_daily_col:
+                s_bd = pd.to_numeric(work[b_daily_col], errors="coerce").fillna(0.0)
+                if s_bd.abs().max() > 0.5:
+                    s_bd = s_bd / 100.0
+                work["VN-Index Index"] = 100.0 * (1.0 + s_bd).cumprod()
+            else:
+                return pd.DataFrame()
 
     clean_series = (
         work.dropna(subset=["Portfolio Index", "VN-Index Index"])
         .drop_duplicates(subset=["Date"], keep="last")
         .reset_index(drop=True)
     )
+
+    # Prepend 26/10/2026 Base = 100.00 start point if the table began on Week 1 close
+    if not clean_series.empty and not has_initial_anchor and clean_series["Date"].iloc[0] != "26/10/2026":
+        start_row = pd.DataFrame(
+            [
+                {
+                    "Date": "26/10/2026",
+                    "Portfolio Index": 100.0,
+                    "VN-Index Index": 100.0,
+                }
+            ]
+        )
+        clean_series = pd.concat([start_row, clean_series], ignore_index=True)
+
     clean_series["Performance Difference"] = clean_series["Portfolio Index"] - clean_series["VN-Index Index"]
     return clean_series
 
 
 def _extract_holdings_totals(context: dict[str, Any]) -> dict[str, float | None]:
-    """Extract Portfolio Total, Cash, and Dividends from `df_holdings` to ensure KPI reconciliation."""
+    """
+    Extract exact Portfolio Total, Cash, and Dividends from `df_holdings` so Section 1 KPIs
+    match the Excel workbook's holdings/valuation table down to the VND.
+    """
     out: dict[str, float | None] = {
         "initial_val": None,
         "latest_val": None,
@@ -1123,45 +1178,77 @@ def _extract_holdings_totals(context: dict[str, Any]) -> dict[str, float | None]
 
     s_col = _pick_col(df_h, ["Stock", "Ticker", "Component", "Symbol", "Asset"])
     init_col = _pick_col(df_h, ["Initial Value", "Invested Capital", "Cost Basis", "Purchase Value"])
-    end_col = _pick_col(df_h, ["Adjusted Value", "Ending Value", "Current Value", "Market Value", "Position Value"])
+    adj_col = _pick_col(df_h, ["Adjusted Value", "Total Value", "Ending Value (incl. Div)", "Adjusted Ending Value"])
+    end_col = _pick_col(df_h, ["Ending Value", "Current Value", "Market Value", "Position Value"])
     pnl_col = _pick_col(df_h, ["Net P/L", "Profit/Loss", "Total P/L", "PnL", "Gain/Loss"])
     ret_col = _pick_col(df_h, ["Total Return", "Cumulative Return", "Return"])
     div_col = _pick_col(df_h, ["Dividend", "Cash Dividend", "Dividends"])
 
-    if s_col:
-        stock_vals = df_h[s_col].astype(str).str.strip().str.upper()
+    if not s_col:
+        return out
 
-        cash_rows = df_h[stock_vals.str.contains(r"\bCASH\b", regex=True, na=False)]
-        if not cash_rows.empty:
-            c_col = end_col or init_col
-            if c_col:
-                out["remaining_cash"] = _to_float(cash_rows[c_col].iloc[-1])
+    stock_vals = df_h[s_col].astype(str).str.strip().str.upper()
 
-        tot_rows = df_h[stock_vals.str.contains(r"\b(?:TOTAL|PORTFOLIO)\b", regex=True, na=False)]
-        if not tot_rows.empty:
-            tr = tot_rows.iloc[-1]
-            if init_col:
-                out["initial_val"] = _to_float(tr.get(init_col))
-            if end_col:
-                out["latest_val"] = _to_float(tr.get(end_col))
-            if pnl_col:
-                out["total_pnl"] = _to_float(tr.get(pnl_col))
-            if ret_col:
-                out["cum_return"] = _to_pct_decimal(tr.get(ret_col), pct_point_threshold=1.5)
+    # 1. Extract remaining cash if explicitly listed
+    cash_rows = df_h[stock_vals.str.contains(r"\bCASH\b", regex=True, na=False)]
+    if not cash_rows.empty:
+        c_col = adj_col or end_col or init_col
+        if c_col:
+            out["remaining_cash"] = _to_float(cash_rows[c_col].iloc[-1])
 
-        if out["latest_val"] is None and end_col:
-            eq_rows = df_h[stock_vals.apply(lambda s: any(t in s for t in APPROVED_STOCKS))]
-            if not eq_rows.empty:
+    # 2. Check explicit Total / Portfolio summary row
+    tot_rows = df_h[stock_vals.str.contains(r"\b(?:TOTAL|PORTFOLIO)\b", regex=True, na=False)]
+    if not tot_rows.empty:
+        tr = tot_rows.iloc[-1]
+        tot_init = _to_float(tr.get(init_col)) if init_col else None
+        tot_adj = _to_float(tr.get(adj_col)) if adj_col else None
+        tot_end = _to_float(tr.get(end_col)) if end_col else None
+        tot_div = (_to_float(tr.get(div_col)) or 0.0) if div_col else 0.0
+        tot_pnl = _to_float(tr.get(pnl_col)) if pnl_col else None
+        tot_ret = _to_pct_decimal(tr.get(ret_col), pct_point_threshold=1.5) if ret_col else None
+
+        # Choose Adjusted Value if present; otherwise Ending Value + Dividend
+        latest_from_tot = tot_adj if tot_adj is not None else (
+            (tot_end + tot_div) if tot_end is not None else None
+        )
+
+        # If the total row summed only the 3 stocks (omitting uninvested cash), add remaining cash
+        if tot_init is not None and 0 < tot_init < INITIAL_CAPITAL_VND - 1.0:
+            cash_v = out["remaining_cash"] if out["remaining_cash"] is not None else (INITIAL_CAPITAL_VND - tot_init)
+            out["remaining_cash"] = cash_v
+            tot_init = tot_init + cash_v
+            if latest_from_tot is not None:
+                latest_from_tot = latest_from_tot + cash_v
+
+        out["initial_val"] = tot_init
+        out["latest_val"] = latest_from_tot
+        out["total_pnl"] = tot_pnl
+        out["cum_return"] = tot_ret
+
+    # 3. Fallback: aggregate directly across DHG, BMP, GMD + Dividends + Cash
+    if out["latest_val"] is None:
+        eq_rows = df_h[stock_vals.apply(lambda s: any(t in s for t in APPROVED_STOCKS))]
+        if not eq_rows.empty:
+            eq_init = pd.to_numeric(eq_rows[init_col], errors="coerce").sum() if init_col else np.nan
+            if adj_col:
+                eq_end = pd.to_numeric(eq_rows[adj_col], errors="coerce").sum()
+                divs = 0.0
+            elif end_col:
                 eq_end = pd.to_numeric(eq_rows[end_col], errors="coerce").sum()
-                eq_init = pd.to_numeric(eq_rows[init_col], errors="coerce").sum() if init_col else np.nan
                 divs = pd.to_numeric(eq_rows[div_col], errors="coerce").sum() if div_col else 0.0
-                cash_v = out["remaining_cash"]
-                if cash_v is None and pd.notna(eq_init) and 0 < eq_init <= INITIAL_CAPITAL_VND:
-                    cash_v = INITIAL_CAPITAL_VND - float(eq_init)
-                    out["remaining_cash"] = cash_v
-                cash_v = cash_v or 0.0
-                if pd.notna(eq_end) and eq_end > 0:
-                    out["latest_val"] = float(eq_end) + float(divs if pd.notna(divs) else 0.0) + float(cash_v)
+            else:
+                eq_end = np.nan
+                divs = 0.0
+
+            cash_v = out["remaining_cash"]
+            if cash_v is None and pd.notna(eq_init) and 0 < eq_init <= INITIAL_CAPITAL_VND:
+                cash_v = INITIAL_CAPITAL_VND - float(eq_init)
+                out["remaining_cash"] = cash_v
+            cash_v = cash_v or 0.0
+
+            if pd.notna(eq_end) and eq_end > 0:
+                out["initial_val"] = (float(eq_init) + float(cash_v)) if pd.notna(eq_init) else INITIAL_CAPITAL_VND
+                out["latest_val"] = float(eq_end) + float(divs if pd.notna(divs) else 0.0) + float(cash_v)
 
     return out
 
@@ -1169,7 +1256,7 @@ def _extract_holdings_totals(context: dict[str, Any]) -> dict[str, float | None]
 def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataFrame) -> None:
     """
     Render:
-      1. Portfolio Overview (4 compact KPI cards with conditional colors & tooltips)
+      1. Portfolio Overview (4 compact KPI cards reconciled directly to the Excel workbook)
       2. Portfolio Performance & Benchmark Comparison (Interactive Base = 100 chart + collapsed detail expanders)
     """
     render_section_header(
@@ -1177,14 +1264,31 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
         "Actual Monitoring Period: 26/10/2026 – 04/12/2026 | Data as of: 04/12/2026",
     )
 
-    kpis = _pick_key(context, ["kpis", "summary_kpis", "portfolio_kpis", "overview", "summary"], {}) or {}
-    if not isinstance(kpis, dict):
-        kpis = {}
-    kpi_space: dict[str, Any] = {**context, **kpis}
+    # Prioritize `load_monitoring_and_scenarios()` (`_mon_raw`) & `_sec04_raw` so Excel monitoring values come first
+    kpi_space: dict[str, Any] = {}
+    for src in (context.get("_mon_raw"), context.get("_sec04_raw"), context):
+        if isinstance(src, dict):
+            for k, v in src.items():
+                if not str(k).startswith("_") and not isinstance(v, (pd.DataFrame, list, tuple, dict)):
+                    if k not in kpi_space or kpi_space[k] is None:
+                        kpi_space[k] = v
+            sub_kpi = _pick_key(src, ["kpis", "summary_kpis", "portfolio_kpis", "overview", "summary"])
+            if isinstance(sub_kpi, dict):
+                for k, v in sub_kpi.items():
+                    if v is not None and (k not in kpi_space or kpi_space[k] is None):
+                        kpi_space[k] = v
+
     holdings_totals = _extract_holdings_totals(context)
+    _exclude_non_cum = ("ann", "annual", "daily", "pre", "hist", "dhg", "bmp", "gmd", "target", "expected")
 
     initial_val = (
-        _to_float(_pick_key(kpi_space, ["initial_value", "Initial Value", "starting_capital", "Initial Capital"]))
+        _to_float(
+            _pick_key(
+                kpi_space,
+                ["initial_value", "Initial Value", "starting_capital", "Initial Capital", "initial_capital"],
+                exclude_tokens=_exclude_non_cum,
+            )
+        )
         or holdings_totals["initial_val"]
         or INITIAL_CAPITAL_VND
     )
@@ -1193,21 +1297,56 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
         _to_float(
             _pick_key(
                 kpi_space,
-                ["adjusted_value", "Adjusted Portfolio Value", "latest_value", "current_value", "ending_value", "Portfolio Value"],
+                [
+                    "adjusted_portfolio_value",
+                    "adjusted_value",
+                    "Adjusted Portfolio Value",
+                    "Adjusted Value",
+                    "latest_portfolio_value",
+                    "latest_value",
+                    "current_value",
+                    "ending_value",
+                    "Portfolio Value",
+                ],
+                exclude_tokens=_exclude_non_cum,
             )
         )
         or holdings_totals["latest_val"]
     )
+
     total_pnl = (
         _to_float(
-            _pick_key(kpi_space, ["total_pnl", "Net P/L", "Portfolio Profit/Loss", "Profit/Loss", "Total P/L", "net_loss"])
+            _pick_key(
+                kpi_space,
+                [
+                    "total_pnl",
+                    "portfolio_pnl",
+                    "Net P/L",
+                    "Portfolio Profit/Loss",
+                    "Profit/Loss",
+                    "Total P/L",
+                    "net_profit_loss",
+                    "net_loss",
+                ],
+                exclude_tokens=_exclude_non_cum,
+            )
         )
         or holdings_totals["total_pnl"]
     )
+
     cum_return = _to_pct_decimal(
         _pick_key(
             kpi_space,
-            ["total_return", "Total Return", "cumulative_return", "Portfolio Cumulative Return", "Cumulative Return"],
+            [
+                "portfolio_cumulative_return",
+                "Portfolio Cumulative Return",
+                "cumulative_return",
+                "Cumulative Return",
+                "total_return",
+                "Total Return",
+                "portfolio_return",
+            ],
+            exclude_tokens=_exclude_non_cum,
         ),
         pct_point_threshold=1.5,
     )
@@ -1217,26 +1356,40 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
     bench_return = _to_pct_decimal(
         _pick_key(
             kpi_space,
-            ["benchmark_return", "Benchmark Return", "Benchmark Cumulative Return", "vnindex_return", "VN-Index Return"],
+            [
+                "benchmark_cumulative_return",
+                "Benchmark Cumulative Return",
+                "vnindex_cumulative_return",
+                "VN-Index Cumulative Return",
+                "benchmark_return",
+                "Benchmark Return",
+                "vnindex_return",
+                "VN-Index Return",
+            ],
+            exclude_tokens=_exclude_non_cum,
         ),
         pct_point_threshold=1.5,
     )
 
-    clean_perf = _build_clean_performance_series(raw_perf_df)
+    clean_perf = _build_clean_performance_series(raw_perf_df, initial_capital=initial_val)
 
-    # Reconcile any missing headline metrics from clean_perf and initial_val
+    # Reconcile any missing headline metrics from `clean_perf` (actual benchmark table) & `initial_val`
     if not clean_perf.empty:
-        if cum_return is None:
+        if latest_val is None and cum_return is None:
             cum_return = (float(clean_perf["Portfolio Index"].iloc[-1]) / float(clean_perf["Portfolio Index"].iloc[0])) - 1.0
         if bench_return is None:
             bench_return = (float(clean_perf["VN-Index Index"].iloc[-1]) / float(clean_perf["VN-Index Index"].iloc[0])) - 1.0
 
+    if latest_val is None and total_pnl is not None:
+        latest_val = initial_val + total_pnl
     if latest_val is None and cum_return is not None:
         latest_val = initial_val * (1.0 + cum_return)
     if total_pnl is None and latest_val is not None:
         total_pnl = latest_val - initial_val
     if cum_return is None and total_pnl is not None and initial_val > ZERO_TOL:
         cum_return = total_pnl / initial_val
+    if cum_return is None and latest_val is not None and initial_val > ZERO_TOL:
+        cum_return = (latest_val / initial_val) - 1.0
 
     c1, c2, c3, c4 = st.columns(4, gap="medium")
     with c1:
@@ -1285,6 +1438,177 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
         )
 
     # --------------------------------------------------------------------------
+    # Section 2: Portfolio Performance & Benchmark Comparison
+    # --------------------------------------------------------------------------
+    render_section_header(
+        "2. Portfolio Performance & Benchmark Comparison",
+        "Normalized Base = 100 Trajectory | Monitoring Period: 26/10/2026 – 04/12/2026",
+    )
+
+    if not clean_perf.empty:
+        ctrl_col1, ctrl_col2 = st.columns([1.15, 1.35], gap="large")
+        with ctrl_col1:
+            series_focus = st.radio(
+                "Highlight Series",
+                options=["Compare Both Series", "Approved Portfolio", "VN-Index Benchmark"],
+                index=0,
+                horizontal=True,
+                key="s04_series_focus_selector",
+            )
+        with ctrl_col2:
+            obs_dates = clean_perf["Date"].tolist()
+            if len(obs_dates) >= 2:
+                d_start, d_end = st.select_slider(
+                    "Observation Date Window (26/10/2026 – 04/12/2026)",
+                    options=obs_dates,
+                    value=(obs_dates[0], obs_dates[-1]),
+                    key="s04_chart_obs_window",
+                )
+                i0, i1 = obs_dates.index(d_start), obs_dates.index(d_end)
+                if i0 > i1:
+                    i0, i1 = i1, i0
+                df_chart = clean_perf.iloc[i0 : i1 + 1].copy()
+            else:
+                df_chart = clean_perf.copy()
+
+        # Re-anchor visual Base = 100 to the selected window start while keeping exact underlying ratio
+        p_base = float(df_chart["Portfolio Index"].iloc[0])
+        b_base = float(df_chart["VN-Index Index"].iloc[0])
+        df_chart["Chart_Port"] = 100.0 * (df_chart["Portfolio Index"] / p_base)
+        df_chart["Chart_Bench"] = 100.0 * (df_chart["VN-Index Index"] / b_base)
+        df_chart["Chart_Diff"] = df_chart["Chart_Port"] - df_chart["Chart_Bench"]
+
+        end_diff = float(df_chart["Chart_Diff"].iloc[-1])
+        win_port_ret = (float(df_chart["Chart_Port"].iloc[-1]) / 100.0) - 1.0
+        win_bench_ret = (float(df_chart["Chart_Bench"].iloc[-1]) / 100.0) - 1.0
+        rel_word = (
+            "Outperformed VN-Index"
+            if end_diff > ZERO_TOL
+            else ("Underperformed VN-Index" if end_diff < -ZERO_TOL else "Matched VN-Index")
+        )
+        diff_color = get_sign_color(end_diff)
+
+        st.markdown(
+            f"""
+            <div class="s04-callout" style="border-left-color: {diff_color};">
+                <strong>Relative Benchmark Performance ({html.escape(df_chart['Date'].iloc[0])} → {html.escape(df_chart['Date'].iloc[-1])}):</strong>
+                Approved Portfolio <strong style="color: {diff_color};">{rel_word} by {end_diff:+.2f} pts ({(win_port_ret - win_bench_ret):+.2%})</strong>
+                &nbsp;|&nbsp; Portfolio: <strong style="color: {get_sign_color(win_port_ret)};">{win_port_ret:+.2%}</strong>
+                &nbsp;vs.&nbsp; VN-Index: <strong style="color: {get_sign_color(win_bench_ret)};">{win_bench_ret:+.2%}</strong>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if HAS_PLOTLY:
+            port_opacity = 0.28 if series_focus == "VN-Index Benchmark" else 1.0
+            bench_opacity = 0.28 if series_focus == "Approved Portfolio" else 1.0
+            port_width = 4.0 if series_focus == "Approved Portfolio" else 3.0
+            bench_width = 4.0 if series_focus == "VN-Index Benchmark" else 2.5
+
+            fig = go.Figure()
+            fig.add_trace(
+                go.Scatter(
+                    x=df_chart["Date"],
+                    y=df_chart["Chart_Port"],
+                    mode="lines+markers",
+                    name="Approved Portfolio (Base = 100)",
+                    opacity=port_opacity,
+                    line=dict(color=COLOR_TERRACOTTA, width=port_width),
+                    marker=dict(size=7, color=COLOR_TERRACOTTA, line=dict(width=1.4, color=COLOR_WHITE)),
+                    customdata=np.stack([df_chart["Chart_Bench"], df_chart["Chart_Diff"]], axis=-1),
+                    hovertemplate=(
+                        "<b>Date:</b> %{x}<br>"
+                        "<b>Approved Portfolio (Base = 100):</b> %{y:.2f}<br>"
+                        "<b>VN-Index Benchmark (Base = 100):</b> %{customdata[0]:.2f}<br>"
+                        "<b>Performance Difference:</b> %{customdata[1]:+.2f} pts"
+                        "<extra></extra>"
+                    ),
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=df_chart["Date"],
+                    y=df_chart["Chart_Bench"],
+                    mode="lines+markers",
+                    name="VN-Index Benchmark (Base = 100)",
+                    opacity=bench_opacity,
+                    line=dict(color=COLOR_NAVY, width=bench_width, dash="dash"),
+                    marker=dict(size=6, color=COLOR_NAVY),
+                    hovertemplate="<b>VN-Index Benchmark (Base = 100):</b> %{y:.2f}<extra></extra>",
+                )
+            )
+            fig.add_hline(y=100.0, line_width=1, line_dash="dot", line_color=TEXT_MUTED, opacity=0.7)
+            fig.update_layout(
+                title=dict(
+                    text="Approved Portfolio vs. VN-Index Benchmark (Normalized Base = 100 | 26/10/2026 – 04/12/2026)",
+                    font=dict(size=14, color=COLOR_NAVY),
+                    x=0.0,
+                ),
+                height=360,
+                margin=dict(l=16, r=16, t=44, b=18),
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor=COLOR_WHITE,
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+                yaxis=dict(
+                    title="Normalized Index Level (Base = 100)",
+                    gridcolor=BORDER_SUBTLE,
+                    zeroline=False,
+                ),
+                xaxis=dict(
+                    title="Monitoring Date",
+                    gridcolor=BORDER_SUBTLE,
+                    showspikes=True,
+                    spikemode="across",
+                    spikesnap="cursor",
+                    spikecolor=COLOR_TERRACOTTA,
+                    spikethickness=1,
+                ),
+                hovermode="x unified",
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+        # Collapsed Expander: "View Detailed Performance Data"
+        with st.expander("View Detailed Performance Data", expanded=False):
+            st.caption("Simplified Normalized Performance Comparison (Monitoring Period: 26/10/2026 – 04/12/2026)")
+            summary_perf_df = clean_perf[
+                ["Date", "Portfolio Index", "VN-Index Index", "Performance Difference"]
+            ].copy()
+            st.dataframe(
+                style_financial_dataframe(
+                    summary_perf_df,
+                    signed_cols=["Performance Difference"],
+                    format_map={
+                        "Portfolio Index": "{:,.2f}",
+                        "VN-Index Index": "{:,.2f}",
+                        "Performance Difference": "{:+,.2f}",
+                    },
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            # Nested expandable control for raw academic verification columns
+            if not raw_perf_df.empty and _nested_toggle(
+                "View Technical Calculation Data", key="s04_toggle_tech_perf_data"
+            ):
+                st.caption(
+                    "Full daily/weekly return and normalized index series for academic verification (26/10/2026 – 04/12/2026)."
+                )
+                date_c = _pick_col(raw_perf_df, ["Date", "date", "Trading Date", "Week", "Period"])
+                tech_df = _filter_to_monitoring_window(raw_perf_df, date_c) if date_c else raw_perf_df.copy()
+                if date_c:
+                    tech_df[date_c] = _format_date_display(tech_df[date_c])
+                tech_df = tech_df.drop(columns=["_ts"], errors="ignore")
+                tech_signed = _detect_signed_columns(tech_df)
+                tech_fmt = _infer_format_map(tech_df)
+                st.dataframe(
+                    style_financial_dataframe(tech_df, signed_cols=tech_signed, format_map=tech_fmt),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+    else:
+        st.warning("Normalized benchmark comparison series was not available in the loaded dataset.")    # --------------------------------------------------------------------------
     # Section 2: Portfolio Performance & Benchmark Comparison
     # --------------------------------------------------------------------------
     render_section_header(
