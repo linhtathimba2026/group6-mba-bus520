@@ -907,6 +907,81 @@ def _find_best_dataframe(
     return best_pair
 
 
+def _locate_holdings_valuation_df(context: dict[str, Any]) -> pd.DataFrame:
+    """
+    Specifically locate the portfolio holdings / position valuation DataFrame (containing DHG, BMP, GMD
+    and their market values / quantities / prices as of 04/12/2026), preventing false matches with
+    multi-date stop-loss or daily return series tables.
+    """
+    # 1. Check explicit holdings/valuation keys inside monitoring/section04 bundles first
+    for src in (context.get("_mon_raw"), context.get("_sec04_raw"), context):
+        if isinstance(src, dict):
+            df_direct = _pick_key(
+                src,
+                [
+                    "df_holdings",
+                    "holdings_df",
+                    "df_valuation",
+                    "valuation_df",
+                    "df_portfolio",
+                    "portfolio_df",
+                    "df_positions",
+                    "positions_df",
+                    "df_stocks",
+                    "stock_performance",
+                ],
+            )
+            if isinstance(df_direct, pd.DataFrame) and not df_direct.empty:
+                return df_direct
+
+    # 2. Score candidate DataFrames across context
+    best_score = -999
+    best_df = pd.DataFrame()
+
+    for path, df in _all_dataframes(context, include_sim=False):
+        if df.empty:
+            continue
+        path_l = path.lower()
+        cols_l = " ".join(str(c).lower() for c in df.columns)
+
+        # Exclude daily/weekly time-series and stop-loss logs
+        if any(bad in cols_l for bad in ("stop-loss", "stop loss", "sl price", "buffer", "r_vnindex", "r_portfolio")):
+            continue
+        if len(df) > 15:
+            continue
+
+        score = 0
+        if any(k in path_l for k in ("holding", "valuation", "position", "portfolio", "stock", "mon_raw", "sec04")):
+            score += 5
+        if "_ratios_raw" in path_l or "sim" in path_l:
+            score -= 5
+
+        if any(k in cols_l for k in ("market value", "ending value", "current value", "position value", "adjusted value")):
+            score += 6
+        if any(k in cols_l for k in ("initial value", "invested", "cost basis", "quantity", "shares", "latest price", "current price")):
+            score += 3
+
+        # Verify at least 2 approved tickers appear in a label column (or index)
+        ticker_hits = 0
+        s_col = _pick_col(df, ["Stock", "Ticker", "Component", "Symbol", "Asset", "Item"])
+        if s_col:
+            vals = " ".join(df[s_col].astype(str).str.upper().tolist())
+            ticker_hits = sum(1 for t in APPROVED_STOCKS if re.search(rf"\b{t}\b", vals))
+        else:
+            idx_vals = " ".join(str(i).upper() for i in df.index.tolist())
+            ticker_hits = sum(1 for t in APPROVED_STOCKS if re.search(rf"\b{t}\b", idx_vals))
+
+        if ticker_hits < 2:
+            continue
+        score += ticker_hits * 4
+
+        if score > best_score:
+            best_score = score
+            best_df = df
+
+    return best_df
+
+
 def _detect_signed_columns(df: pd.DataFrame, exclude: set[str] | None = None) -> list[str]:
     exclude = exclude or set()
     keywords = (
@@ -1062,7 +1137,6 @@ def _build_clean_performance_series(
       - Portfolio Index (Base = 100)
       - VN-Index Index (Base = 100)
       - Performance Difference
-    Preserves true cumulative returns from 26/10/2026 without erasing Week 1 / Day 1 moves.
     """
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
@@ -1170,103 +1244,261 @@ def _build_clean_performance_series(
     return clean_series
 
 
-def _extract_holdings_totals(context: dict[str, Any]) -> dict[str, float | None]:
+def _compute_authoritative_portfolio_valuation(
+    context: dict[str, Any], kpi_space: dict[str, Any]
+) -> dict[str, float | None]:
     """
-    Extract exact Portfolio Total, Cash, and Dividends from `df_holdings` so Section 1 KPIs
-    match the Excel workbook's holdings/valuation table down to the VND.
+    Reconcile Portfolio Valuation as of 04/12/2026 directly from the Excel holdings/valuation table:
+      Portfolio Value = DHG Market Value + BMP Market Value + GMD Market Value + Remaining Cash
+      Portfolio P/L   = Portfolio Value - Initial Capital
+      Portfolio Return = (Portfolio P/L / Initial Capital)
     """
-    out: dict[str, float | None] = {
-        "initial_val": None,
-        "latest_val": None,
-        "total_pnl": None,
-        "cum_return": None,
-        "remaining_cash": None,
-    }
-    _, df_h = _find_best_dataframe(
-        context,
-        key_candidates=["df_holdings", "df_stocks", "stock_performance", "holdings", "df_positions", "stock_returns"],
-        col_hints=["Ticker", "Stock", "Initial Value", "Ending Value", "Dividend", "Total Return"],
-        min_col_score=1,
+    _exclude_non_cum = ("ann", "annual", "daily", "pre", "hist", "dhg", "bmp", "gmd", "target", "expected")
+
+    initial_capital = (
+        _to_float(
+            _pick_key(
+                kpi_space,
+                ["initial_value", "Initial Value", "starting_capital", "Initial Capital", "initial_capital"],
+                exclude_tokens=_exclude_non_cum,
+            )
+        )
+        or INITIAL_CAPITAL_VND
     )
-    if df_h is None or df_h.empty:
-        return out
 
-    s_col = _pick_col(df_h, ["Stock", "Ticker", "Component", "Symbol", "Asset"])
-    init_col = _pick_col(df_h, ["Initial Value", "Invested Capital", "Cost Basis", "Purchase Value"])
-    adj_col = _pick_col(df_h, ["Adjusted Value", "Total Value", "Ending Value (incl. Div)", "Adjusted Ending Value"])
-    end_col = _pick_col(df_h, ["Ending Value", "Current Value", "Market Value", "Position Value"])
-    pnl_col = _pick_col(df_h, ["Net P/L", "Profit/Loss", "Total P/L", "PnL", "Gain/Loss"])
-    ret_col = _pick_col(df_h, ["Total Return", "Cumulative Return", "Return"])
-    div_col = _pick_col(df_h, ["Dividend", "Cash Dividend", "Dividends"])
+    out: dict[str, float | None] = {
+        "initial_capital": initial_capital,
+        "stock_market_value": None,
+        "remaining_cash": None,
+        "portfolio_value": None,
+        "portfolio_pnl": None,
+        "portfolio_return": None,
+    }
 
-    if not s_col:
-        return out
+    df_h = _locate_holdings_valuation_df(context)
+    stock_mvs: dict[str, float] = {}
+    stock_inits: dict[str, float] = {}
+    rem_cash: float | None = None
+    explicit_tot_port_val: float | None = None
 
-    stock_vals = df_h[s_col].astype(str).str.strip().str.upper()
+    if df_h is not None and not df_h.empty:
+        work_h = df_h.copy()
+        s_col = _pick_col(work_h, ["Stock", "Ticker", "Component", "Symbol", "Asset", "Item"])
+        if s_col is None:
+            work_h = work_h.reset_index()
+            s_col = work_h.columns[0]
 
-    cash_rows = df_h[stock_vals.str.contains(r"\bCASH\b", regex=True, na=False)]
-    if not cash_rows.empty:
-        c_col = adj_col or end_col or init_col
-        if c_col:
-            out["remaining_cash"] = _to_float(cash_rows[c_col].iloc[-1])
-
-    tot_rows = df_h[stock_vals.str.contains(r"\b(?:TOTAL|PORTFOLIO)\b", regex=True, na=False)]
-    if not tot_rows.empty:
-        tr = tot_rows.iloc[-1]
-        tot_init = _to_float(tr.get(init_col)) if init_col else None
-        tot_adj = _to_float(tr.get(adj_col)) if adj_col else None
-        tot_end = _to_float(tr.get(end_col)) if end_col else None
-        tot_div = (_to_float(tr.get(div_col)) or 0.0) if div_col else 0.0
-        tot_pnl = _to_float(tr.get(pnl_col)) if pnl_col else None
-        tot_ret = _to_pct_decimal(tr.get(ret_col), pct_point_threshold=1.5) if ret_col else None
-
-        latest_from_tot = tot_adj if tot_adj is not None else (
-            (tot_end + tot_div) if tot_end is not None else None
+        mv_col = _pick_col(
+            work_h,
+            [
+                "Market Value (VND)",
+                "Market Value",
+                "Ending Value",
+                "Current Value",
+                "Position Value",
+                "Adjusted Value",
+                "Valuation (VND)",
+                "Valuation",
+            ],
+        )
+        init_col = _pick_col(
+            work_h,
+            ["Initial Value (VND)", "Initial Value", "Invested Capital", "Cost Basis", "Purchase Value"],
+        )
+        qty_col = _pick_col(work_h, ["Quantity", "Shares", "Units", "Qty", "Volume"])
+        px_col = _pick_col(
+            work_h,
+            ["Latest Price", "Current Price", "Ending Price", "Close Price", "Closing Price", "Market Price"],
         )
 
-        if tot_init is not None and 0 < tot_init < INITIAL_CAPITAL_VND - 1.0:
-            cash_v = out["remaining_cash"] if out["remaining_cash"] is not None else (INITIAL_CAPITAL_VND - tot_init)
-            out["remaining_cash"] = cash_v
-            tot_init = tot_init + cash_v
-            if latest_from_tot is not None:
-                latest_from_tot = latest_from_tot + cash_v
+        # Fallback: pick rightmost numeric column if market value header uses an unexpected name
+        if mv_col is None:
+            num_cols = [
+                c
+                for c in work_h.columns
+                if c != s_col and pd.to_numeric(work_h[c], errors="coerce").dropna().abs().max() > 1_000_000
+            ]
+            if num_cols:
+                mv_col = num_cols[-1]
 
-        out["initial_val"] = tot_init
-        out["latest_val"] = latest_from_tot
-        out["total_pnl"] = tot_pnl
-        out["cum_return"] = tot_ret
+        for _, r in work_h.iterrows():
+            raw_lbl = str(r.get(s_col, "")).strip()
+            lbl_up = raw_lbl.upper()
+            if not lbl_up or lbl_up in {"NAN", "NONE"}:
+                continue
 
-    if out["latest_val"] is None:
-        eq_rows = df_h[stock_vals.apply(lambda s: any(t in s for t in APPROVED_STOCKS))]
-        if not eq_rows.empty:
-            eq_init = pd.to_numeric(eq_rows[init_col], errors="coerce").sum() if init_col else np.nan
-            if adj_col:
-                eq_end = pd.to_numeric(eq_rows[adj_col], errors="coerce").sum()
-                divs = 0.0
-            elif end_col:
-                eq_end = pd.to_numeric(eq_rows[end_col], errors="coerce").sum()
-                divs = pd.to_numeric(eq_rows[div_col], errors="coerce").sum() if div_col else 0.0
-            else:
-                eq_end = np.nan
-                divs = 0.0
+            mv_v = _to_float(r.get(mv_col)) if mv_col else None
+            init_v = _to_float(r.get(init_col)) if init_col else None
 
-            cash_v = out["remaining_cash"]
-            if cash_v is None and pd.notna(eq_init) and 0 < eq_init <= INITIAL_CAPITAL_VND:
-                cash_v = INITIAL_CAPITAL_VND - float(eq_init)
-                out["remaining_cash"] = cash_v
-            cash_v = cash_v or 0.0
+            # Check if row represents one of the 3 approved holdings (DHG, BMP, GMD)
+            matched_tkr = next((t for t in APPROVED_STOCKS if re.search(rf"\b{t}\b", lbl_up)), None)
+            if matched_tkr is not None and "TOTAL" not in lbl_up:
+                if mv_v is None and qty_col and px_col:
+                    q_v = _to_float(r.get(qty_col))
+                    p_v = _to_float(r.get(px_col))
+                    if q_v is not None and p_v is not None:
+                        mv_v = q_v * p_v
+                if mv_v is not None:
+                    stock_mvs[matched_tkr] = mv_v
+                if init_v is not None:
+                    stock_inits[matched_tkr] = init_v
+                continue
 
-            if pd.notna(eq_end) and eq_end > 0:
-                out["initial_val"] = (float(eq_init) + float(cash_v)) if pd.notna(eq_init) else INITIAL_CAPITAL_VND
-                out["latest_val"] = float(eq_end) + float(divs if pd.notna(divs) else 0.0) + float(cash_v)
+            # Check if row represents Remaining / Uninvested Cash
+            if "CASH" in lbl_up:
+                cash_candidate = mv_v if mv_v is not None else init_v
+                if cash_candidate is not None:
+                    rem_cash = cash_candidate
+                continue
+
+            # Check if row represents Total Portfolio Value (distinct from Total Stock Market Value)
+            if "PORTFOLIO" in lbl_up and ("TOTAL" in lbl_up or "VALUE" in lbl_up):
+                if mv_v is not None:
+                    explicit_tot_port_val = mv_v
+                if init_v is not None and init_v > 0:
+                    initial_capital = init_v
+                    out["initial_capital"] = initial_capital
+
+    # Check scalar KPI keys for Remaining Cash if not present as a row in `df_h`
+    if rem_cash is None:
+        rem_cash = _to_float(
+            _pick_key(
+                kpi_space,
+                ["remaining_cash", "Remaining Cash", "uninvested_cash", "Uninvested Cash", "cash_balance", "Cash"],
+                exclude_tokens=_exclude_non_cum,
+            )
+        )
+
+    # Derive Remaining Cash from Initial Capital - sum(Initial Stock Costs) if still None
+    if rem_cash is None and len(stock_inits) == len(APPROVED_STOCKS):
+        tot_init_stocks = sum(stock_inits.values())
+        if 0 < tot_init_stocks <= initial_capital:
+            rem_cash = initial_capital - tot_init_stocks
+
+    # Compute authoritative Portfolio Value = DHG MV + BMP MV + GMD MV + Remaining Cash
+    if len(stock_mvs) == len(APPROVED_STOCKS):
+        total_stock_mv = sum(stock_mvs[t] for t in APPROVED_STOCKS)
+        cash_used = rem_cash if rem_cash is not None else 0.0
+        port_val = total_stock_mv + cash_used
+
+        out["stock_market_value"] = total_stock_mv
+        out["remaining_cash"] = rem_cash
+        out["portfolio_value"] = port_val
+        out["portfolio_pnl"] = port_val - initial_capital
+        out["portfolio_return"] = (
+            (port_val - initial_capital) / initial_capital if initial_capital > ZERO_TOL else None
+        )
+        return out
+
+    # Secondary fallback: explicit Total Portfolio Value row or scalar KPI
+    port_val = explicit_tot_port_val or _to_float(
+        _pick_key(
+            kpi_space,
+            [
+                "total_portfolio_value",
+                "Total Portfolio Value",
+                "adjusted_portfolio_value",
+                "Adjusted Portfolio Value",
+                "latest_portfolio_value",
+                "Portfolio Value",
+            ],
+            exclude_tokens=_exclude_non_cum,
+        )
+    )
+    if port_val is not None:
+        out["remaining_cash"] = rem_cash
+        out["portfolio_value"] = port_val
+        out["portfolio_pnl"] = port_val - initial_capital
+        out["portfolio_return"] = (
+            (port_val - initial_capital) / initial_capital if initial_capital > ZERO_TOL else None
+        )
 
     return out
+
+
+def _compute_independent_vnindex_return(
+    context: dict[str, Any], raw_perf_df: pd.DataFrame
+) -> float | None:
+    """
+    Calculate VN-Index cumulative return independently using the actual VN-Index observations
+    from 26/10/2026 to 04/12/2026. Never mixes or couples with Portfolio Return.
+    """
+    candidate_dfs: list[pd.DataFrame] = []
+    if raw_perf_df is not None and not raw_perf_df.empty:
+        candidate_dfs.append(raw_perf_df)
+
+    for src in (context.get("_mon_raw"), context.get("_sec04_raw"), context.get("_ratios_raw"), context):
+        if isinstance(src, dict):
+            for k in ("df_benchmark", "benchmark_df", "df_weekly", "weekly_df", "df_monitoring", "df_sim"):
+                v = src.get(k)
+                if isinstance(v, pd.DataFrame) and not v.empty:
+                    candidate_dfs.append(v)
+
+    for _, df in _all_dataframes(context, include_sim=True):
+        if not df.empty:
+            candidate_dfs.append(df)
+
+    seen_ids: set[int] = set()
+    for df in candidate_dfs:
+        if id(df) in seen_ids:
+            continue
+        seen_ids.add(id(df))
+
+        date_col = _pick_col(df, ["Date", "date", "Trading Date", "Week", "Period"])
+        if date_col is None:
+            continue
+
+        work = _filter_to_monitoring_window(df, date_col)
+        if work.empty:
+            continue
+
+        # 1. Prefer raw VN-Index close / index level observations (26/10/2026 to 04/12/2026)
+        vn_level_col = _pick_col(
+            work,
+            ["VNINDEX", "VN-Index", "VNINDEX_Close", "VN-Index Close", "Benchmark Value", "vnindex_close"],
+        )
+        if vn_level_col is not None:
+            s_lvl = pd.to_numeric(work[vn_level_col], errors="coerce").dropna()
+            if len(s_lvl) >= 2 and abs(float(s_lvl.iloc[0])) > ZERO_TOL:
+                return (float(s_lvl.iloc[-1]) / float(s_lvl.iloc[0])) - 1.0
+
+        # 2. Next check normalized VN-Index Base = 100 series (`Index_100_xl` / `VN-Index Base 100`)
+        vn_100_col = _pick_col(
+            work,
+            ["Index_100_xl", "VN-Index Base 100", "VN-Index Index", "Benchmark Base 100", "VNINDEX_100"],
+        )
+        if vn_100_col is not None:
+            s_100 = pd.to_numeric(work[vn_100_col], errors="coerce").dropna()
+            if len(s_100) >= 2 and abs(float(s_100.iloc[0])) > ZERO_TOL:
+                return (float(s_100.iloc[-1]) / float(s_100.iloc[0])) - 1.0
+
+        # 3. Next check explicit Benchmark Cumulative Return column
+        vn_cum_col = _pick_col(
+            work,
+            ["Benchmark Cumulative Return", "VN-Index Cumulative Return", "Benchmark Return"],
+        )
+        if vn_cum_col is not None:
+            s_cum = pd.to_numeric(work[vn_cum_col], errors="coerce").dropna()
+            if not s_cum.empty:
+                last_cum = float(s_cum.iloc[-1])
+                return last_cum / 100.0 if abs(last_cum) > 1.5 else last_cum
+
+        # 4. Finally check daily VN-Index return series (`r_VNIndex`)
+        vn_ret_col = _pick_col(work, ["r_VNIndex", "bench_ret", "Daily Benchmark Return"])
+        if vn_ret_col is not None:
+            s_ret = pd.to_numeric(work[vn_ret_col], errors="coerce").dropna()
+            if not s_ret.empty:
+                if s_ret.abs().max() > 0.5:
+                    s_ret = s_ret / 100.0
+                return float((1.0 + s_ret).prod() - 1.0)
+
+    return None
 
 
 def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataFrame) -> None:
     """
     Render:
-      1. Portfolio Overview (4 compact KPI cards reconciled directly to the Excel workbook)
+      1. Portfolio Overview (4 compact KPI cards reconciled directly to the Excel valuation table)
       2. Portfolio Performance & Benchmark Comparison (Interactive Base = 100 chart + collapsed detail expanders)
     """
     render_section_header(
@@ -1287,117 +1519,17 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
                     if v is not None and (k not in kpi_space or kpi_space[k] is None):
                         kpi_space[k] = v
 
-    holdings_totals = _extract_holdings_totals(context)
-    _exclude_non_cum = ("ann", "annual", "daily", "pre", "hist", "dhg", "bmp", "gmd", "target", "expected")
+    # 1. Reconcile Portfolio Valuation, P/L, and Cumulative Return from the Excel holdings valuation table
+    valuation = _compute_authoritative_portfolio_valuation(context, kpi_space)
+    initial_val = valuation["initial_capital"] or INITIAL_CAPITAL_VND
+    latest_val = valuation["portfolio_value"]
+    total_pnl = valuation["portfolio_pnl"]
+    cum_return = valuation["portfolio_return"]
 
-    initial_val = (
-        _to_float(
-            _pick_key(
-                kpi_space,
-                ["initial_value", "Initial Value", "starting_capital", "Initial Capital", "initial_capital"],
-                exclude_tokens=_exclude_non_cum,
-            )
-        )
-        or holdings_totals["initial_val"]
-        or INITIAL_CAPITAL_VND
-    )
-
-    latest_val = (
-        _to_float(
-            _pick_key(
-                kpi_space,
-                [
-                    "adjusted_portfolio_value",
-                    "adjusted_value",
-                    "Adjusted Portfolio Value",
-                    "Adjusted Value",
-                    "latest_portfolio_value",
-                    "latest_value",
-                    "current_value",
-                    "ending_value",
-                    "Portfolio Value",
-                ],
-                exclude_tokens=_exclude_non_cum,
-            )
-        )
-        or holdings_totals["latest_val"]
-    )
-
-    total_pnl = (
-        _to_float(
-            _pick_key(
-                kpi_space,
-                [
-                    "total_pnl",
-                    "portfolio_pnl",
-                    "Net P/L",
-                    "Portfolio Profit/Loss",
-                    "Profit/Loss",
-                    "Total P/L",
-                    "net_profit_loss",
-                    "net_loss",
-                ],
-                exclude_tokens=_exclude_non_cum,
-            )
-        )
-        or holdings_totals["total_pnl"]
-    )
-
-    cum_return = _to_pct_decimal(
-        _pick_key(
-            kpi_space,
-            [
-                "portfolio_cumulative_return",
-                "Portfolio Cumulative Return",
-                "cumulative_return",
-                "Cumulative Return",
-                "total_return",
-                "Total Return",
-                "portfolio_return",
-            ],
-            exclude_tokens=_exclude_non_cum,
-        ),
-        pct_point_threshold=1.5,
-    )
-    if cum_return is None:
-        cum_return = holdings_totals["cum_return"]
-
-    bench_return = _to_pct_decimal(
-        _pick_key(
-            kpi_space,
-            [
-                "benchmark_cumulative_return",
-                "Benchmark Cumulative Return",
-                "vnindex_cumulative_return",
-                "VN-Index Cumulative Return",
-                "benchmark_return",
-                "Benchmark Return",
-                "vnindex_return",
-                "VN-Index Return",
-            ],
-            exclude_tokens=_exclude_non_cum,
-        ),
-        pct_point_threshold=1.5,
-    )
+    # 2. Calculate VN-Index Benchmark Return independently over 26/10/2026 – 04/12/2026
+    bench_return = _compute_independent_vnindex_return(context, raw_perf_df)
 
     clean_perf = _build_clean_performance_series(raw_perf_df, initial_capital=initial_val)
-
-    if not clean_perf.empty:
-        if latest_val is None and cum_return is None:
-            cum_return = (float(clean_perf["Portfolio Index"].iloc[-1]) / float(clean_perf["Portfolio Index"].iloc[0])) - 1.0
-        if bench_return is None:
-            bench_return = (float(clean_perf["VN-Index Index"].iloc[-1]) / float(clean_perf["VN-Index Index"].iloc[0])) - 1.0
-
-    if latest_val is None and total_pnl is not None:
-        latest_val = initial_val + total_pnl
-    if latest_val is None and cum_return is not None:
-        latest_val = initial_val * (1.0 + cum_return)
-    if total_pnl is None and latest_val is not None:
-        total_pnl = latest_val - initial_val
-    if cum_return is None and total_pnl is not None and initial_val > ZERO_TOL:
-        cum_return = total_pnl / initial_val
-    if cum_return is None and latest_val is not None and initial_val > ZERO_TOL:
-        cum_return = (latest_val / initial_val) - 1.0
 
     c1, c2, c3, c4 = st.columns(4, gap="medium")
     with c1:
@@ -1408,8 +1540,8 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
             date_tag="As of 04/12/2026",
             subtitle=f"Initial Capital: VND {initial_val:,.0f}",
             tooltip=(
-                "Latest Portfolio Value as of 04/12/2026, reflecting market value of DHG, BMP, and GMD "
-                "positions plus remaining cash and eligible cash dividends."
+                "Latest Portfolio Value as of 04/12/2026 = DHG Market Value + BMP Market Value + "
+                "GMD Market Value + Remaining Cash."
             ),
             conditional=False,
             accent_color=COLOR_NAVY,
@@ -1421,7 +1553,7 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
             fmt="VND {:+,.0f}",
             date_tag="26/10/2026 – 04/12/2026",
             subtitle="Net monetary gain / loss vs. initial capital",
-            tooltip="Total Profit / Loss (VND) = Latest Portfolio Value − Initial Investment Capital (VND 5.00B).",
+            tooltip="Total Profit / Loss (VND) = Latest Portfolio Value − Initial Capital (VND 5,000,000,000).",
             conditional=True,
         )
     with c3:
@@ -1431,7 +1563,7 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
             fmt="{:+.2%}",
             date_tag="26/10/2026 – 04/12/2026",
             subtitle="Approved portfolio total cumulative return",
-            tooltip="Cumulative percentage return of the approved DHG/BMP/GMD portfolio across 26/10/2026 – 04/12/2026.",
+            tooltip="Portfolio Cumulative Return (%) = (Portfolio P/L / Initial Capital) × 100.",
             conditional=True,
         )
     with c4:
@@ -1836,9 +1968,12 @@ def _build_stock_snapshots(
                     }
 
     if df_holdings is not None and not df_holdings.empty:
-        h_stock = _pick_col(df_holdings, ["Stock", "Ticker", "Component", "Symbol"])
+        h_stock = _pick_col(df_holdings, ["Stock", "Ticker", "Component", "Symbol", "Asset", "Item"])
         h_init = _pick_col(df_holdings, ["Initial Value", "Invested Capital", "Cost Basis", "Purchase Value"])
-        h_end = _pick_col(df_holdings, ["Ending Value", "Current Value", "Market Value", "Position Value"])
+        h_end = _pick_col(
+            df_holdings,
+            ["Market Value (VND)", "Market Value", "Ending Value", "Current Value", "Position Value", "Adjusted Value"],
+        )
         h_ret = _pick_col(df_holdings, ["Price Return", "Total Return", "Return"])
         h_qty = _pick_col(df_holdings, ["Quantity", "Shares", "Units", "Volume"])
         h_entry = _pick_col(df_holdings, ["Entry Price", "Purchase Price", "Buy Price", "Cost Price"])
@@ -1848,7 +1983,9 @@ def _build_stock_snapshots(
         if h_stock:
             for _, r in df_holdings.iterrows():
                 raw_t = str(r.get(h_stock, "")).strip().upper()
-                tkr = next((t for t in APPROVED_STOCKS if t in raw_t), None)
+                if "TOTAL" in raw_t:
+                    continue
+                tkr = next((t for t in APPROVED_STOCKS if re.search(rf"\b{t}\b", raw_t)), None)
                 if tkr is None:
                     continue
                 cal = calib_levels.get(tkr, {})
@@ -2045,67 +2182,85 @@ def _render_stock_monitor_card(snap: dict[str, Any], highlighted: bool = False) 
 def _build_concise_attribution_df(
     df_holdings: pd.DataFrame,
     snapshots: dict[str, dict[str, Any]],
-    holdings_totals: dict[str, float | None],
+    valuation: dict[str, float | None],
 ) -> pd.DataFrame:
     """
-    Build the concise 6-column Portfolio Attribution Summary Table:
+    Build the concise 6-column Portfolio Attribution Summary Table reconciled with the
+    Excel valuation table:
       Stock | Approved Weight | Invested Capital | Latest Price | Current Position Value | Actual Weight
     """
     rows: list[dict[str, Any]] = []
     if df_holdings is not None and not df_holdings.empty:
-        s_col = _pick_col(df_holdings, ["Stock", "Ticker", "Component", "Symbol"])
-        w_col = _pick_col(df_holdings, ["Approved Weight", "Target Weight", "Weight"])
-        inv_col = _pick_col(df_holdings, ["Initial Value", "Invested Capital", "Cost Basis", "Purchase Value"])
-        cur_val_col = _pick_col(df_holdings, ["Ending Value", "Current Value", "Market Value", "Position Value"])
-        act_w_col = _pick_col(df_holdings, ["Actual Weight", "Current Weight", "Ending Weight"])
-        px_col = _pick_col(df_holdings, ["Latest Price", "Current Price", "Ending Price", "Close Price"])
-        epx_col = _pick_col(df_holdings, ["Entry Price", "Purchase Price", "Buy Price", "Cost Price"])
-        qty_col = _pick_col(df_holdings, ["Quantity", "Shares", "Units", "Volume"])
+        work_h = df_holdings.copy()
+        s_col = _pick_col(work_h, ["Stock", "Ticker", "Component", "Symbol", "Asset", "Item"])
+        if s_col is None:
+            work_h = work_h.reset_index()
+            s_col = work_h.columns[0]
 
-        if s_col:
-            for _, r in df_holdings.iterrows():
-                raw_t = str(r.get(s_col, "")).strip().upper()
-                tkr = next((t for t in APPROVED_STOCKS if t in raw_t), None)
-                if tkr is None:
-                    continue
+        w_col = _pick_col(work_h, ["Approved Weight", "Target Weight", "Weight"])
+        inv_col = _pick_col(work_h, ["Initial Value (VND)", "Initial Value", "Invested Capital", "Cost Basis", "Purchase Value"])
+        cur_val_col = _pick_col(
+            work_h,
+            [
+                "Market Value (VND)",
+                "Market Value",
+                "Ending Value",
+                "Current Value",
+                "Position Value",
+                "Adjusted Value",
+            ],
+        )
+        act_w_col = _pick_col(work_h, ["Actual Weight", "Current Weight", "Ending Weight"])
+        px_col = _pick_col(work_h, ["Latest Price", "Current Price", "Ending Price", "Close Price"])
+        epx_col = _pick_col(work_h, ["Entry Price", "Purchase Price", "Buy Price", "Cost Price"])
+        qty_col = _pick_col(work_h, ["Quantity", "Shares", "Units", "Volume"])
 
-                snap = snapshots.get(tkr, {})
-                app_w = _to_pct_decimal(r.get(w_col), pct_point_threshold=1.5) if w_col else None
-                if app_w is None:
-                    app_w = APPROVED_WEIGHTS[tkr]
+        for _, r in work_h.iterrows():
+            raw_t = str(r.get(s_col, "")).strip().upper()
+            if "TOTAL" in raw_t:
+                continue
+            tkr = next((t for t in APPROVED_STOCKS if re.search(rf"\b{t}\b", raw_t)), None)
+            if tkr is None:
+                continue
 
-                qty_v = _to_float(r.get(qty_col)) if qty_col else None
-                entry_px = (_to_float(r.get(epx_col)) if epx_col else None) or _to_float(snap.get("Entry Price"))
-                latest_px = (_to_float(r.get(px_col)) if px_col else None) or _to_float(snap.get("Latest Price"))
+            snap = snapshots.get(tkr, {})
+            app_w = _to_pct_decimal(r.get(w_col), pct_point_threshold=1.5) if w_col else None
+            if app_w is None:
+                app_w = APPROVED_WEIGHTS[tkr]
 
-                inv_cap = _to_float(r.get(inv_col)) if inv_col else None
-                if inv_cap is None and qty_v and entry_px:
-                    inv_cap = qty_v * entry_px
+            qty_v = _to_float(r.get(qty_col)) if qty_col else None
+            entry_px = (_to_float(r.get(epx_col)) if epx_col else None) or _to_float(snap.get("Entry Price"))
+            latest_px = (_to_float(r.get(px_col)) if px_col else None) or _to_float(snap.get("Latest Price"))
 
-                cur_val = _to_float(r.get(cur_val_col)) if cur_val_col else None
-                if cur_val is None and qty_v and latest_px:
-                    cur_val = qty_v * latest_px
-                elif cur_val is None and inv_cap is not None and snap.get("Current Return") is not None:
-                    cur_val = inv_cap * (1.0 + float(snap["Current Return"]))
+            inv_cap = _to_float(r.get(inv_col)) if inv_col else None
+            if inv_cap is None and qty_v and entry_px:
+                inv_cap = qty_v * entry_px
 
-                act_w = _to_pct_decimal(r.get(act_w_col), pct_point_threshold=1.5) if act_w_col else None
+            cur_val = _to_float(r.get(cur_val_col)) if cur_val_col else None
+            if cur_val is None and qty_v and latest_px:
+                cur_val = qty_v * latest_px
+            elif cur_val is None and inv_cap is not None and snap.get("Current Return") is not None:
+                cur_val = inv_cap * (1.0 + float(snap["Current Return"]))
 
-                rows.append(
-                    {
-                        "Stock": tkr,
-                        "Approved Weight": app_w,
-                        "Invested Capital": inv_cap,
-                        "Latest Price": latest_px,
-                        "Current Position Value": cur_val,
-                        "Actual Weight": act_w,
-                    }
-                )
+            act_w = _to_pct_decimal(r.get(act_w_col), pct_point_threshold=1.5) if act_w_col else None
+
+            rows.append(
+                {
+                    "Stock": tkr,
+                    "Approved Weight": app_w,
+                    "Invested Capital": inv_cap,
+                    "Latest Price": latest_px,
+                    "Current Position Value": cur_val,
+                    "Actual Weight": act_w,
+                }
+            )
 
     if not rows and snapshots:
+        init_cap = valuation.get("initial_capital") or INITIAL_CAPITAL_VND
         for tkr in APPROVED_STOCKS:
             snap = snapshots.get(tkr, {})
             app_w = APPROVED_WEIGHTS[tkr]
-            inv_cap = INITIAL_CAPITAL_VND * app_w
+            inv_cap = init_cap * app_w
             ret_v = _to_pct_decimal(snap.get("Current Return"), pct_point_threshold=1.5)
             cur_val = inv_cap * (1.0 + ret_v) if ret_v is not None else None
             rows.append(
@@ -2124,8 +2279,10 @@ def _build_concise_attribution_df(
         return summary_df
 
     tot_cur_stocks = pd.to_numeric(summary_df["Current Position Value"], errors="coerce").sum()
-    rem_cash = holdings_totals.get("remaining_cash")
-    tot_portfolio_val = (tot_cur_stocks + (rem_cash or 0.0)) if pd.notna(tot_cur_stocks) else np.nan
+    rem_cash = valuation.get("remaining_cash")
+    tot_portfolio_val = valuation.get("portfolio_value") or (
+        (tot_cur_stocks + (rem_cash or 0.0)) if pd.notna(tot_cur_stocks) else np.nan
+    )
 
     if summary_df["Actual Weight"].isna().all() and pd.notna(tot_portfolio_val) and tot_portfolio_val > ZERO_TOL:
         summary_df["Actual Weight"] = (
@@ -2136,7 +2293,7 @@ def _build_concise_attribution_df(
         cash_row = pd.DataFrame(
             [
                 {
-                    "Stock": "Uninvested Cash",
+                    "Stock": "Remaining Cash",
                     "Approved Weight": 0.0,
                     "Invested Capital": rem_cash,
                     "Latest Price": np.nan,
@@ -2156,12 +2313,7 @@ def render_section_holdings_and_stoploss(context: dict[str, Any]) -> None:
         "Approved Allocation: DHG 58.7% | BMP 23.2% | GMD 18.1% | Latest Status as of: 04/12/2026",
     )
 
-    _, df_holdings = _find_best_dataframe(
-        context,
-        key_candidates=["df_holdings", "df_stocks", "stock_performance", "holdings", "df_positions", "stock_returns"],
-        col_hints=["Ticker", "Stock", "Initial Value", "Ending Value", "Dividend", "Total Return"],
-        min_col_score=1,
-    )
+    df_holdings = _locate_holdings_valuation_df(context)
 
     _, df_sl = _find_best_dataframe(
         context,
@@ -2177,7 +2329,7 @@ def render_section_holdings_and_stoploss(context: dict[str, Any]) -> None:
         min_col_score=1,
     )
 
-    holdings_totals = _extract_holdings_totals(context)
+    valuation = _compute_authoritative_portfolio_valuation(context, context)
     snapshots, daily_history_df = _build_stock_snapshots(df_sl, df_holdings, df_sl_calib)
 
     if "s04_active_stock" not in st.session_state:
@@ -2288,7 +2440,7 @@ def render_section_holdings_and_stoploss(context: dict[str, Any]) -> None:
                     hide_index=True,
                 )
 
-    summary_attr_df = _build_concise_attribution_df(df_holdings, snapshots, holdings_totals)
+    summary_attr_df = _build_concise_attribution_df(df_holdings, snapshots, valuation)
     if not summary_attr_df.empty:
         st.markdown("**Portfolio Position Attribution Summary**")
         st.dataframe(
@@ -2313,16 +2465,7 @@ def render_section_holdings_and_stoploss(context: dict[str, Any]) -> None:
         st.caption(
             "Detailed share quantities, initial purchase prices, dividends receivable, and remaining cash balance."
         )
-        kpis = _pick_key(context, ["kpis", "summary_kpis", "portfolio_kpis", "overview", "summary"], {}) or {}
-        rem_cash = (
-            _to_float(
-                _pick_key(
-                    {**context, **(kpis if isinstance(kpis, dict) else {})},
-                    ["remaining_cash", "Remaining Cash", "cash", "Cash", "uninvested_cash"],
-                )
-            )
-            or holdings_totals.get("remaining_cash")
-        )
+        rem_cash = valuation.get("remaining_cash")
         if rem_cash is not None:
             st.markdown(
                 f"""
@@ -2334,7 +2477,7 @@ def render_section_holdings_and_stoploss(context: dict[str, Any]) -> None:
             )
 
         if not df_holdings.empty:
-            h_stock_col = _pick_col(df_holdings, ["Stock", "Ticker", "Component", "Symbol"])
+            h_stock_col = _pick_col(df_holdings, ["Stock", "Ticker", "Component", "Symbol", "Asset", "Item"])
             st.dataframe(
                 style_financial_dataframe(
                     df_holdings,
