@@ -1137,6 +1137,13 @@ def render_section_benchmark_comparison(
             unsafe_allow_html=True,
         )
 
+        focus_series = st.radio(
+            "Highlight performance series",
+            options=["Both", "Portfolio", "VN-Index"],
+            horizontal=True,
+            key="s04_benchmark_focus",
+        )
+
         if HAS_PLOTLY:
             fig = go.Figure()
             fig.add_trace(
@@ -1145,7 +1152,7 @@ def render_section_benchmark_comparison(
                     y=df_plot["Port_Display"],
                     mode="lines+markers",
                     name="Approved Portfolio (Base = 100)",
-                    line=dict(color=COLOR_TERRACOTTA, width=3.2),
+                    line=dict(color=COLOR_TERRACOTTA, width=4.0 if focus_series == "Portfolio" else 3.2, dash="solid"),
                     marker=dict(size=7, color=COLOR_TERRACOTTA, line=dict(width=1.5, color=COLOR_WHITE)),
                     customdata=np.stack([df_plot["Bench_Display"], df_plot["Diff_Display"]], axis=-1),
                     hovertemplate=(
@@ -1163,7 +1170,7 @@ def render_section_benchmark_comparison(
                     y=df_plot["Bench_Display"],
                     mode="lines+markers",
                     name="VN-Index Benchmark (Base = 100)",
-                    line=dict(color=COLOR_NAVY, width=2.6, dash="dash"),
+                    line=dict(color=COLOR_NAVY, width=4.0 if focus_series == "VN-Index" else 2.6, dash="dash"),
                     marker=dict(size=6, color=COLOR_NAVY),
                     hovertemplate="<b>VN-Index Benchmark:</b> %{y:.2f}<extra></extra>",
                 )
@@ -1209,14 +1216,29 @@ def render_section_benchmark_comparison(
     if not df_bench.empty:
         if path_b:
             used_paths.add(path_b)
-        with st.expander("View Benchmark Comparison Data Table", expanded=False):
-            signed_cols = _detect_signed_columns(df_bench)
-            fmt_map = _infer_format_map(df_bench)
-            st.dataframe(
-                style_financial_dataframe(df_bench, signed_cols=signed_cols, format_map=fmt_map),
-                use_container_width=True,
-                hide_index=True,
-            )
+        # Present a short investor-friendly table first; retain raw technical fields separately.
+        with st.expander("View Detailed Performance Data", expanded=False):
+            date_c = _pick_col(df_bench, ["Date", "Trading Date", "Monitoring Date"])
+            port_c = _pick_col(df_bench, ["Portfolio_100", "Portfolio Base 100", "Portfolio (Base = 100)", "Portfolio Index"])
+            bench_c = _pick_col(df_bench, ["VNIndex_100", "VNIndex 100", "VN-Index Base 100", "VN-Index (Base = 100)", "Index_100"])
+            diff_c = _pick_col(df_bench, ["Performance Difference", "Spread", "Excess Return", "Active Return"])
+            simple_cols = [c for c in [date_c, port_c, bench_c, diff_c] if c and c in df_bench.columns]
+            if simple_cols:
+                simple_df = df_bench[simple_cols].copy()
+                simple_df.columns = ["Date" if c == date_c else "Portfolio Index" if c == port_c else "VN-Index" if c == bench_c else "Performance Difference" for c in simple_cols]
+                st.dataframe(
+                    style_financial_dataframe(simple_df, signed_cols=["Performance Difference"], format_map=_infer_format_map(simple_df)),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("A simplified view could not be mapped from the available columns. The technical table remains available below.")
+            with st.expander("View technical calculation data", expanded=False):
+                st.dataframe(
+                    style_financial_dataframe(df_bench, signed_cols=_detect_signed_columns(df_bench), format_map=_infer_format_map(df_bench)),
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
 
 # ==============================================================================
@@ -1257,19 +1279,10 @@ def _style_sl_status_badge(val: str) -> str:
 
 def render_section_holdings_and_stoploss(context: dict[str, Any], used_paths: set[str]) -> None:
     render_section_header(
-        "3. Approved Portfolio Holdings & Stop-Loss Monitoring",
-        "Approved Allocation: DHG 58.7% | BMP 23.2% | GMD 18.1% | Monitoring Period: 26 Oct – 04 Dec 2026",
+        "3. Portfolio Holdings & Stop-Loss Monitor",
+        "Latest position status as of 04 Dec 2026 | Actual monitoring: 26 Oct – 04 Dec 2026",
     )
 
-    # Interactive Stock Selector to highlight selected stock across Holdings & Stop-Loss views
-    selected_stock = st.radio(
-        "Highlight Position",
-        options=["All", "DHG", "BMP", "GMD"],
-        horizontal=True,
-        key="s04_selected_stock_highlight",
-    )
-
-    # 3A. Stock-Level Return Attribution Table
     path_h, df_holdings = _find_df_by_keys_or_cols(
         context,
         key_candidates=["df_holdings", "df_stocks", "stock_performance", "holdings", "df_positions", "stock_returns"],
@@ -1277,26 +1290,9 @@ def render_section_holdings_and_stoploss(context: dict[str, Any], used_paths: se
         exclude_paths=used_paths,
         min_score=1,
     )
-    if not df_holdings.empty:
-        if path_h:
-            used_paths.add(path_h)
-        st.markdown("**Approved Portfolio Position Attribution**")
-        h_stock_col = _pick_col(df_holdings, ["Stock", "Ticker", "Component", "Symbol", "Asset"])
-        signed_h = _detect_signed_columns(df_holdings)
-        fmt_h = _infer_format_map(df_holdings)
-        st.dataframe(
-            style_financial_dataframe(
-                df_holdings,
-                signed_cols=signed_h,
-                format_map=fmt_h,
-                highlight_col=h_stock_col,
-                highlight_value=selected_stock,
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
+    if path_h:
+        used_paths.add(path_h)
 
-    # 3B. Simplified Stop-Loss Monitoring
     path_sl, df_sl = _find_df_by_keys_or_cols(
         context,
         key_candidates=["df_stop_loss", "df_stoploss", "stop_loss", "df_sl", "df_risk_monitoring", "df_drift_sl"],
@@ -1317,150 +1313,150 @@ def render_section_holdings_and_stoploss(context: dict[str, Any], used_paths: se
     if path_cal:
         used_paths.add(path_cal)
 
+    # Position attribution is available on demand; keep the landing view concise.
+    if not df_holdings.empty:
+        with st.expander("View Portfolio Allocation & Position Details", expanded=False):
+            h_stock_col = _pick_col(df_holdings, ["Stock", "Ticker", "Component", "Symbol", "Asset"])
+            st.dataframe(
+                style_financial_dataframe(
+                    df_holdings,
+                    signed_cols=_detect_signed_columns(df_holdings),
+                    format_map=_infer_format_map(df_holdings),
+                    highlight_col=h_stock_col,
+                    highlight_value=st.session_state.get("s04_stock_detail_selector", "DHG"),
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
     if df_sl.empty:
+        st.info("Stop-loss monitoring details are not available in the loaded dataset.")
         return
 
-    st.markdown("**Stop-Loss Protection Status**")
-
     stock_col = _pick_col(df_sl, ["Stock", "Ticker", "Symbol", "Asset", "stock", "ticker"])
-    entry_col = _pick_col(
-        df_sl,
-        ["Entry Price (Purchase Price)", "Entry Price", "Purchase Price", "Buy Price", "Cost Price", "entry_price"],
-    )
+    entry_col = _pick_col(df_sl, ["Entry Price (Purchase Price)", "Entry Price", "Purchase Price", "Buy Price", "Cost Price", "entry_price"])
     curr_col = _pick_col(df_sl, ["Current Price", "Market Price", "Last Price", "Price", "current_price"])
     sl_col = _pick_col(df_sl, ["Stop-Loss Price", "Stop Loss Price", "SL Price", "Stop-Loss", "stop_loss_price"])
     ret_col = _pick_col(df_sl, ["Current Return", "Price Return", "Return", "Unrealized Return", "current_return"])
     status_col = _pick_col(df_sl, ["Status", "SL Status", "Alert Status", "Signal", "status"])
     warn_col = _pick_col(df_sl, ["Warning Margin", "Distance to Warning", "Warning Buffer"])
 
-    if all([stock_col, entry_col, curr_col, sl_col]):
-        if status_col:
-            status_series = df_sl[status_col].apply(_normalize_sl_status)
-        else:
-            status_series = df_sl.apply(
-                lambda r: _derive_status_from_existing_thresholds(r, curr_col, sl_col, warn_col),
-                axis=1,
-            )
+    if not all([stock_col, entry_col, curr_col, sl_col]):
+        st.warning("The loaded stop-loss data is missing one or more required fields.")
+        with st.expander("View available monitoring data"):
+            st.dataframe(sanitize_dataframe_labels(df_sl), use_container_width=True, hide_index=True)
+        return
 
-        if ret_col:
-            curr_ret_series = pd.to_numeric(df_sl[ret_col], errors="coerce")
-        else:
-            e_num = pd.to_numeric(df_sl[entry_col], errors="coerce")
-            c_num = pd.to_numeric(df_sl[curr_col], errors="coerce")
-            curr_ret_series = (c_num - e_num) / e_num
+    work = df_sl.copy()
+    work["_stock_key"] = work[stock_col].astype(str).str.strip().str.upper()
+    work = work[work["_stock_key"].isin(["DHG", "BMP", "GMD"])].copy()
+    if work.empty:
+        st.warning("No DHG, BMP or GMD rows were found in the stop-loss dataset.")
+        return
 
-        main_sl_df = pd.DataFrame(
-            {
-                "Stock": df_sl[stock_col],
-                "Entry Price": df_sl[entry_col],
-                "Current Price": df_sl[curr_col],
-                "Stop-Loss Price": df_sl[sl_col],
-                "Current Return": curr_ret_series,
-                "Status": status_series,
-            }
-        )
+    # Keep the latest available row for each stock; do not aggregate daily observations.
+    date_col = _pick_col(work, ["Date", "Monitoring Date", "Trading Date"])
+    if date_col:
+        parsed_dates = pd.to_datetime(work[date_col], errors="coerce", dayfirst=True)
+        work["_parsed_date"] = parsed_dates
+        work = work.sort_values("_parsed_date")
+    latest = work.groupby("_stock_key", as_index=False).tail(1).copy()
 
-        # Visual Stop-Loss Proximity Indicators (one per stock)
-        vis_cols = st.columns(len(main_sl_df), gap="medium")
-        for col_widget, (_, r) in zip(vis_cols, main_sl_df.iterrows()):
-            tkr = str(r["Stock"]).strip()
-            e_p = _to_float(r["Entry Price"]) or 0.0
-            c_p = _to_float(r["Current Price"]) or 0.0
-            s_p = _to_float(r["Stop-Loss Price"]) or 0.0
-            st_lbl = str(r["Status"])
-
-            buf_vnd = c_p - s_p
-            buf_pct = (buf_vnd / c_p) if c_p > ZERO_TOL else 0.0
-            total_span = max(e_p - s_p, c_p - s_p, 1.0)
-            safety_ratio = float(np.clip((c_p - s_p) / total_span, 0.04, 1.0))
-
-            if st_lbl == "Triggered":
-                st_color, st_bg = COLOR_NEG, BG_NEG
-            elif st_lbl == "Approaching Stop-Loss":
-                st_color, st_bg = COLOR_WARN, BG_WARN
-            else:
-                st_color, st_bg = COLOR_POS, BG_POS
-
-            hl_cls = " s04-sl-card-highlight" if selected_stock != "All" and selected_stock.upper() in tkr.upper() else ""
-            tip = (
-                f"{tkr} Stop-Loss Proximity | Entry: {e_p:,.2f} | Current: {c_p:,.2f} | "
-                f"Stop-Loss: {s_p:,.2f} | Remaining Buffer: {buf_vnd:+,.2f} ({buf_pct:+.2%})"
-            )
-
-            with col_widget:
-                st.markdown(
-                    f"""
-                    <div class="s04-sl-card{hl_cls}" title="{html.escape(tip)}">
-                        <div class="s04-sl-hdr">
-                            <span class="s04-sl-ticker">{html.escape(tkr)}</span>
-                            <span class="s04-sl-badge" style="color: {st_color}; background: {st_bg};">{html.escape(st_lbl)}</span>
-                        </div>
-                        <div class="s04-sl-track">
-                            <div class="s04-sl-fill" style="width: {safety_ratio * 100:.1f}%; background: {st_color};"></div>
-                        </div>
-                        <div class="s04-sl-meta">
-                            <span>Current: <strong>{c_p:,.2f}</strong></span>
-                            <span>Stop-Loss: <strong>{s_p:,.2f}</strong></span>
-                            <span>Buffer: <strong style="color: {get_sign_color(buf_vnd)};">{buf_vnd:+,.2f} ({buf_pct:+.2%})</strong></span>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-        styled_sl = style_financial_dataframe(
-            main_sl_df,
-            signed_cols=["Current Return"],
-            format_map={
-                "Entry Price": "{:,.2f}",
-                "Current Price": "{:,.2f}",
-                "Stop-Loss Price": "{:,.2f}",
-                "Current Return": "{:+.2%}",
-            },
-            extra_col_stylers={"Status": _style_sl_status_badge},
-            highlight_col="Stock",
-            highlight_value=selected_stock,
-        )
-        st.dataframe(styled_sl, use_container_width=True, hide_index=True)
+    if status_col:
+        latest["_status"] = latest[status_col].apply(_normalize_sl_status)
     else:
-        st.dataframe(sanitize_dataframe_labels(df_sl), use_container_width=True, hide_index=True)
+        latest["_status"] = latest.apply(
+            lambda r: _derive_status_from_existing_thresholds(r, curr_col, sl_col, warn_col), axis=1
+        )
+    latest["_entry"] = pd.to_numeric(latest[entry_col], errors="coerce")
+    latest["_current"] = pd.to_numeric(latest[curr_col], errors="coerce")
+    latest["_stop"] = pd.to_numeric(latest[sl_col], errors="coerce")
+    if ret_col:
+        latest["_return"] = pd.to_numeric(latest[ret_col], errors="coerce")
+    else:
+        latest["_return"] = (latest["_current"] - latest["_entry"]) / latest["_entry"]
+    latest["_buffer"] = (latest["_current"] - latest["_stop"]) / latest["_current"]
 
-    # Required non-technical investor explanation below main Stop-Loss table
+    stock_order = ["DHG", "BMP", "GMD"]
+    available = [x for x in stock_order if x in latest["_stock_key"].tolist()]
+    selected_stock = st.radio(
+        "Select a holding",
+        options=available,
+        horizontal=True,
+        key="s04_stock_detail_selector",
+    )
+    row = latest.loc[latest["_stock_key"] == selected_stock].iloc[-1]
+
+    status = str(row["_status"])
+    status_color = COLOR_NEG if status == "Triggered" else COLOR_WARN if status == "Approaching Stop-Loss" else COLOR_POS
+    status_bg = BG_NEG if status == "Triggered" else BG_WARN if status == "Approaching Stop-Loss" else BG_POS
+
     st.markdown(
-        """
-        <div class="s04-callout">
-            Stop-loss is a predefined price level used to limit potential investment losses.
-            If a stock reaches or falls below this level, the investor should review the position
-            and consider the appropriate action.
+        f"""
+        <div class="s04-sl-card s04-sl-card-highlight">
+          <div class="s04-sl-hdr">
+            <span class="s04-sl-ticker">{html.escape(selected_stock)} — Latest Position</span>
+            <span class="s04-sl-badge" style="color:{status_color};background:{status_bg};">{html.escape(status)}</span>
+          </div>
+          <div class="s04-sl-meta">
+            <span>Entry Price<br><strong>{row["_entry"]:,.2f}</strong></span>
+            <span>Latest Price<br><strong>{row["_current"]:,.2f}</strong></span>
+            <span>Stop-Loss Price<br><strong>{row["_stop"]:,.2f}</strong></span>
+            <span>Return<br><strong style="color:{get_sign_color(row["_return"])};">{row["_return"]:+.2%}</strong></span>
+            <span>Buffer to Stop-Loss<br><strong style="color:{get_sign_color(row["_buffer"])};">{row["_buffer"]:+.2%}</strong></span>
+          </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    # Collapsed technical expander preserving all detailed calibration, drift & risk budget tables
-    with st.expander("View Detailed Stop-Loss Calculation", expanded=False):
-        st.caption(
-            "Full stop-loss buffer calculations, equity weight drift monitoring, and 10-day 95% VaR volatility calibration."
-        )
-        tech_signed = _detect_signed_columns(df_sl)
-        tech_fmt = _infer_format_map(df_sl)
+    # Compact all-holdings status overview; technical daily rows remain hidden by default.
+    overview = latest[["_stock_key", "_entry", "_current", "_stop", "_return", "_buffer", "_status"]].copy()
+    overview.columns = ["Stock", "Entry Price", "Latest Price", "Stop-Loss Price", "Return", "Buffer to Stop-Loss", "Status"]
+    with st.expander("View all holdings at a glance", expanded=True):
         st.dataframe(
             style_financial_dataframe(
-                df_sl,
-                signed_cols=tech_signed,
-                format_map=tech_fmt,
-                highlight_col=stock_col,
+                overview,
+                signed_cols=["Return", "Buffer to Stop-Loss"],
+                format_map={
+                    "Entry Price": "{:,.2f}",
+                    "Latest Price": "{:,.2f}",
+                    "Stop-Loss Price": "{:,.2f}",
+                    "Return": "{:+.2%}",
+                    "Buffer to Stop-Loss": "{:+.2%}",
+                },
+                extra_col_stylers={"Status": _style_sl_status_badge},
+                highlight_col="Stock",
                 highlight_value=selected_stock,
             ),
             use_container_width=True,
             hide_index=True,
         )
+
+    st.caption("Safe = current price remains above the stop-loss level. Approaching = close to the threshold. Triggered = current price has reached or fallen below the threshold.")
+
+    with st.expander("View daily Stop-Loss history & technical calculations", expanded=False):
+        st.caption("Detailed daily observations and calibration inputs are retained here for review; they are not required for the main monitoring view.")
+        detail = df_sl.copy()
+        if stock_col:
+            detail = detail[detail[stock_col].astype(str).str.strip().str.upper() == selected_stock]
+        st.dataframe(
+            style_financial_dataframe(
+                detail,
+                signed_cols=_detect_signed_columns(detail),
+                format_map=_infer_format_map(detail),
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
         if not df_sl_calib.empty:
-            st.markdown("**Volatility Calibration & Risk Budget Parameters**")
-            calib_signed = _detect_signed_columns(df_sl_calib)
-            calib_fmt = _infer_format_map(df_sl_calib)
+            st.markdown("**Stop-Loss Calibration Details**")
+            calib = df_sl_calib.copy()
+            calib_stock = _pick_col(calib, ["Stock", "Ticker", "Symbol"])
+            if calib_stock:
+                calib = calib[calib[calib_stock].astype(str).str.strip().str.upper() == selected_stock]
             st.dataframe(
-                style_financial_dataframe(df_sl_calib, signed_cols=calib_signed, format_map=calib_fmt),
+                style_financial_dataframe(calib, signed_cols=_detect_signed_columns(calib), format_map=_infer_format_map(calib)),
                 use_container_width=True,
                 hide_index=True,
             )
@@ -1715,25 +1711,17 @@ def _compute_ratios_for_period(
 def render_section_risk_ratios(context: dict[str, Any]) -> None:
     render_section_header(
         "4. Risk-Adjusted Performance Ratios",
-        "Evaluation Period: 28 Daily Return Observations | Data as of: 04 Dec 2026",
+        "Evaluation Period: 26 Oct – 04 Dec 2026 | Daily return observations available in this window",
     )
 
     period_dfs, metrics_meta = _build_period_datasets(context)
-    period_options = [PERIOD_LABEL_LIVE, PERIOD_LABEL_HIST]
-
-    selected_period = st.radio(
-        "Select Evaluation Period",
-        options=period_options,
-        index=0,
-        horizontal=True,
-        key="s04_eval_period_selector_final",
-    )
-
-    selected_df = period_dfs.get(selected_period)
+    # Step 4 evaluates only the actual monitoring window; historical reference is not offered here.
+    selected_period = PERIOD_LABEL_LIVE
+    selected_df = period_dfs.get(PERIOD_LABEL_LIVE)
     active_metrics, missing_notes = _compute_ratios_for_period(selected_period, selected_df, metrics_meta, context)
 
     st.markdown(
-        f'<div class="s04-active-pill">Active Evaluation Window: {html.escape(selected_period)}</div>',
+        '<div class="s04-active-pill">Evaluation Window: 26 Oct – 04 Dec 2026</div>',
         unsafe_allow_html=True,
     )
 
@@ -1759,7 +1747,7 @@ def render_section_risk_ratios(context: dict[str, Any]) -> None:
                 label=display_name,
                 value=val,
                 fmt=fmt,
-                date_tag="28 Obs" if selected_period == PERIOD_LABEL_LIVE else "2021–2026",
+                date_tag="26 Oct – 04 Dec 2026",
                 subtitle=meta["short"],
                 tooltip=meta["tooltip"],
                 conditional=True,
@@ -1914,7 +1902,7 @@ def _build_scenario_records(context: dict[str, Any], used_paths: set[str]) -> li
                 "Portfolio CAGR": port_cagr,
                 "Projected 2030 Value": proj_2030_val,
                 "Projected 2031 Value": proj_2031_val,
-                "Projected 5-Year Gain": proj_5y_gain,
+                "Projected Gain": proj_5y_gain,
                 "VN-Index CAGR": bench_cagr,
                 "Initial Capital": init_cap,
             }
@@ -1960,7 +1948,7 @@ def render_section_scenarios(context: dict[str, Any], used_paths: set[str]) -> N
     port_cagr = _to_float(active.get("Portfolio CAGR"))
     bench_cagr = _to_float(active.get("VN-Index CAGR"))
     val_2030 = _to_float(active.get("Projected 2030 Value"))
-    gain_5y = _to_float(active.get("Projected 5-Year Gain"))
+    gain_5y = _to_float(active.get("Projected Gain"))
     init_cap = _to_float(active.get("Initial Capital")) or INITIAL_CAPITAL_VND
     cagr_spread = (port_cagr - bench_cagr) if (port_cagr is not None and bench_cagr is not None) else None
 
@@ -1988,12 +1976,12 @@ def render_section_scenarios(context: dict[str, Any], used_paths: set[str]) -> N
         )
     with k3:
         render_kpi_card(
-            label="Projected 5-Year Gain",
+            label="Projected Gain",
             value=(gain_5y / 1e9) if gain_5y is not None else None,
             fmt="VND {:+.2f}B",
-            date_tag="5-Year Horizon",
+            date_tag="Projection Horizon",
             subtitle=f"VND {gain_5y:+,.0f}" if gain_5y is not None else "Cumulative hypothetical gain",
-            tooltip=f"Hypothetical 5-year cumulative capital appreciation above initial VND {init_cap / 1e9:.2f}B.",
+            tooltip=f"Hypothetical cumulative capital appreciation above initial VND {init_cap / 1e9:.2f}B.",
             conditional=True,
         )
     with k4:
@@ -2071,7 +2059,7 @@ def render_section_scenarios(context: dict[str, Any], used_paths: set[str]) -> N
 
         fig_s.update_layout(
             title=dict(
-                text=f"Hypothetical 5-Year Projected Wealth Trajectory (2026–2030) — {selected_scenario}",
+                text=f"Hypothetical Projected Wealth Trajectory (2026–2030) — {selected_scenario}",
                 font=dict(size=14, color=COLOR_NAVY),
                 x=0.0,
             ),
@@ -2114,7 +2102,7 @@ def render_section_scenarios(context: dict[str, Any], used_paths: set[str]) -> N
             "GMD CAGR",
             "Portfolio CAGR",
             "Projected 2031 Value",
-            "Projected 5-Year Gain",
+            "Projected Gain",
             "VN-Index CAGR",
         ]
     ]
@@ -2126,7 +2114,7 @@ def render_section_scenarios(context: dict[str, Any], used_paths: set[str]) -> N
             "BMP CAGR",
             "GMD CAGR",
             "Portfolio CAGR",
-            "Projected 5-Year Gain",
+            "Projected Gain",
             "VN-Index CAGR",
         ],
         format_map={
@@ -2135,7 +2123,7 @@ def render_section_scenarios(context: dict[str, Any], used_paths: set[str]) -> N
             "GMD CAGR": "{:+.2%}",
             "Portfolio CAGR": "{:+.2%}",
             "Projected 2031 Value": "VND {:,.0f}",
-            "Projected 5-Year Gain": "VND {:+,.0f}",
+            "Projected Gain": "VND {:+,.0f}",
             "VN-Index CAGR": "{:+.2%}",
         },
         highlight_col="Scenario",
@@ -2157,8 +2145,7 @@ def render_page() -> None:
             <h1>Portfolio Monitoring, Risk Ratios &amp; Scenario Analysis</h1>
             <p class="s04-hero-meta">
                 Monitoring Period: 26 Oct – 04 Dec 2026 &nbsp;|&nbsp;
-                Evaluation Period: 28 Daily Return Observations &nbsp;|&nbsp;
-                Projection Period: 2026–2030 &nbsp;|&nbsp;
+                Evaluation Period: 26 Oct – 04 Dec 2026 &nbsp;|&nbsp;
                 Data as of: 04 Dec 2026
             </p>
             <div class="s04-alloc-pill-row">
