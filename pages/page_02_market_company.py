@@ -1,593 +1,800 @@
-"""Page 02 – MARKET & COMPANY ANALYSIS.
+"""Section 02 – Market & Company Analysis (Interactive Industry Peer Comparison).
 
-Implements:
-- Section A: Qualitative, text-based Sector Analysis across Healthcare & Pharmaceuticals,
-  Construction Materials, and Logistics (no numerical rankings or fabricated sector stats).
-- Section B: Company Financial Comparison for BMP, DNP, and TDH sourced strictly from
-  BMP_DNP_TDH_Comparison.xlsx (Main Comparison, Inputs, Trends 2021-9M2026, Notes & Caveats).
+Reads directly from 'Step 3.1 Main comparison.xlsx' across 3 industry sheets:
+  - Healthcare & Pharmaceuticals ('DHG-TRA-IMP'): DHG, TRA, IMP
+  - Construction Materials ('BMP-HT1-VGC'): BMP, HT1, VGC
+  - Logistics & Port Operations ('GMD-VSC-PDN'): GMD, VSC, PDN
 """
 
+from typing import Any, Dict, List
+import numpy as np
 import pandas as pd
+import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from data_loader import load_fundamental_comparison
-from portfolio_config import COLORS
-from ui_components import apply_plotly_theme, render_section_header
+from data_loader import (
+    APPROVED_WEIGHTS,
+    INDUSTRY_COMPANIES,
+    INDUSTRY_METRIC_CATALOG,
+    INDUSTRY_REPORTING_PERIODS,
+    format_industry_metric_value,
+    load_industry_comparison,
+)
 
-COMPANY_COLORS = {
-    "BMP": COLORS["sage_green"],   # #81AFA0
-    "DNP": COLORS["terracotta"],   # #E17B5E
-    "TDH": COLORS["navy_blue"],    # #3C415B
+INDUSTRY_ORDER: List[str] = [
+    "Healthcare & Pharmaceuticals",
+    "Construction Materials",
+    "Logistics & Port Operations",
+]
+
+PERIOD_DISPLAY_LABELS: Dict[str, str] = {
+    "2021": "FY 2021 (Full Year)",
+    "2022": "FY 2022 (Full Year)",
+    "2023": "FY 2023 (Full Year)",
+    "2024": "FY 2024 (Full Year)",
+    "2025": "FY 2025 (Full Year)",
+    "9M/2026": "9M/2026 (Q1–Q3 Cumulative, Unannualized)",
 }
 
 
-def _render_sector_card(
-    title: str,
-    subtitle: str,
-    accent_color: str,
-    overview: str,
-    drivers: str,
-    opportunities: str,
-    risks: str,
-    outlook: str,
-) -> None:
-    """Render a structured qualitative sector analysis card (text-based only)."""
-    st.markdown(
-        f"""
-        <div style="
-            background-color: {COLORS['white']};
-            border: 1px solid {COLORS['border_subtle']};
-            border-top: 4px solid {accent_color};
-            border-radius: 14px;
-            padding: 1.15rem 1.25rem;
-            box-shadow: 0 4px 14px rgba(60, 65, 91, 0.06);
-            height: 100%;
-            font-size: 0.88rem;
-            line-height: 1.58;
-            color: {COLORS['navy_blue']};
-        ">
-            <div style="font-size: 1.04rem; font-weight: 700; color: {COLORS['navy_blue']}; margin-bottom: 0.15rem;">
-                {title}
-            </div>
-            <div style="font-size: 0.78rem; font-weight: 600; color: {accent_color}; margin-bottom: 0.75rem;">
-                {subtitle}
-            </div>
-            <p style="margin-bottom: 0.55rem;"><strong>Industry Overview:</strong> {overview}</p>
-            <p style="margin-bottom: 0.55rem;"><strong>Key Growth Drivers:</strong> {drivers}</p>
-            <p style="margin-bottom: 0.55rem;"><strong>Investment Opportunities:</strong> {opportunities}</p>
-            <p style="margin-bottom: 0.55rem;"><strong>Industry Risks:</strong> {risks}</p>
-            <p style="margin-bottom: 0;"><strong>Investment Outlook:</strong> {outlook}</p>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+def _get_val(df_ind: pd.DataFrame, metric: str, ticker: str, period: str) -> float:
+    """Retrieve a single scalar value from the active industry DataFrame."""
+    sub = df_ind[(df_ind["Metric"] == metric) & (df_ind["Ticker"] == ticker)]
+    if sub.empty:
+        return np.nan
+    val = sub.iloc[0][period]
+    return float(val) if pd.notna(val) else np.nan
 
 
-def _build_trend_figure(
-    df_series: pd.DataFrame,
-    title: str,
-    y_title: str,
+def _make_period_bar_chart(
+    df_ind: pd.DataFrame,
+    metric_label: str,
+    unit: str,
+    tickers: List[str],
+    colors: Dict[str, str],
+    period: str,
+    chart_title: str,
 ) -> go.Figure:
-    """Build a 2021–2025 multi-year Plotly line chart for BMP, DNP, and TDH."""
-    years = ["2021", "2022", "2023", "2024", "2025"]
-    fig = go.Figure()
+    """Build a single-period 3-company comparison bar chart with clean value labels."""
+    vals = [_get_val(df_ind, metric_label, t, period) for t in tickers]
+    text_labels = [format_industry_metric_value(v, unit) for v in vals]
 
-    for ticker in ["BMP", "DNP", "TDH"]:
-        row = df_series[df_series["Ticker"] == ticker]
-        if row.empty:
-            continue
-        y_vals = [
-            float(row[yr].iloc[0]) if pd.notna(row[yr].iloc[0]) else None
-            for yr in years
+    fig = go.Figure(
+        data=[
+            go.Bar(
+                x=tickers,
+                y=vals,
+                marker_color=[colors[t] for t in tickers],
+                text=text_labels,
+                textposition="outside",
+                cliponaxis=False,
+                hovertemplate=(
+                    "<b>%{x}</b><br>"
+                    f"{metric_label} ({period}): "
+                    "%{text}<extra></extra>"
+                ),
+            )
+        ]
+    )
+    finite_vals = [v for v in vals if pd.notna(v)]
+    y_max = max(finite_vals) * 1.22 if finite_vals and max(finite_vals) > 0 else None
+
+    fig.update_layout(
+        title=dict(text=chart_title, font=dict(size=14)),
+        xaxis_title=None,
+        yaxis_title=unit,
+        yaxis=dict(range=[0, y_max] if y_max else None, gridcolor="rgba(148,163,184,0.2)"),
+        margin=dict(l=16, r=16, t=46, b=24),
+        height=305,
+        showlegend=False,
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def _make_trend_line_chart(
+    df_ind: pd.DataFrame,
+    metric_label: str,
+    unit: str,
+    tickers: List[str],
+    colors: Dict[str, str],
+    chart_title: str,
+) -> go.Figure:
+    """Build a 2021–9M/2026 trend line chart distinguishing full years from 9M/2026."""
+    fig = go.Figure()
+    for t in tickers:
+        y_vals = [_get_val(df_ind, metric_label, t, p) for p in INDUSTRY_REPORTING_PERIODS]
+        hover_txt = [
+            f"<b>{t}</b> | {p}<br>{metric_label}: {format_industry_metric_value(v, unit)}"
+            for p, v in zip(INDUSTRY_REPORTING_PERIODS, y_vals)
         ]
         fig.add_trace(
             go.Scatter(
-                x=years,
+                x=INDUSTRY_REPORTING_PERIODS,
                 y=y_vals,
-                mode="lines+markers+text",
-                name=ticker,
-                text=[f"{v:,.1f}" if v is not None else "" for v in y_vals],
-                textposition="top center",
-                textfont=dict(size=10, color=COMPANY_COLORS[ticker]),
-                line=dict(color=COMPANY_COLORS[ticker], width=2.8),
-                marker=dict(size=8, color=COMPANY_COLORS[ticker]),
-                hovertemplate=f"<b>{ticker}</b> (%{{x}}): %{{y:,.2f}} VND bn<extra></extra>",
+                mode="lines+markers",
+                name=t,
+                line=dict(color=colors[t], width=2.6),
+                marker=dict(size=8, color=colors[t]),
+                text=hover_txt,
+                hovertemplate="%{text}<extra></extra>",
             )
         )
 
-    apply_plotly_theme(fig, title=title, height=370)
-    fig.update_yaxes(title_text=y_title)
-    fig.update_xaxes(title_text="Fiscal Year", type="category")
+    fig.add_vline(
+        x=4.5,
+        line_width=1.2,
+        line_dash="dash",
+        line_color="rgba(100,116,139,0.65)",
+    )
+    fig.add_annotation(
+        x="9M/2026",
+        y=1.04,
+        yref="paper",
+        text="9M/2026 (Q1–Q3)",
+        showarrow=False,
+        font=dict(size=10, color="#64748B"),
+    )
+
+    fig.update_layout(
+        title=dict(text=chart_title, font=dict(size=14)),
+        xaxis_title=None,
+        yaxis_title=unit,
+        yaxis=dict(gridcolor="rgba(148,163,184,0.2)"),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
+        margin=dict(l=16, r=16, t=54, b=24),
+        height=315,
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+    )
     return fig
 
 
-def _build_grouped_metric_figure(
-    df_main: pd.DataFrame,
-    metrics: list[str],
-    period_key: str,
-    title: str,
-    y_title: str,
-    is_pct: bool = True,
-) -> go.Figure:
-    """Build a grouped bar chart for BMP, DNP, and TDH for FY2025 or 9M 2026."""
-    suffix = "FY2025_num" if period_key == "FY2025" else "9M2026_num"
-    sub = df_main[df_main["Metric"].isin(metrics)].set_index("Metric").reindex(metrics)
-
-    fig = go.Figure()
-    for ticker in ["BMP", "DNP", "TDH"]:
-        col_name = f"{ticker}_{suffix}"
-        raw_vals = [sub.loc[m, col_name] for m in metrics]
-        y_vals = [
-            (float(v) * 100.0 if is_pct else float(v)) if pd.notna(v) else None
-            for v in raw_vals
-        ]
-        labels = [
-            (f"{v:.1f}%" if is_pct else f"{v:.2f}x") if v is not None else "N/A"
-            for v in y_vals
-        ]
-        fig.add_trace(
-            go.Bar(
-                x=metrics,
-                y=y_vals,
-                name=ticker,
-                marker_color=COMPANY_COLORS[ticker],
-                text=labels,
-                textposition="outside",
-                textfont=dict(size=11, color=COLORS["navy_blue"]),
-                hovertemplate=(
-                    f"<b>{ticker}</b> — %{{x}}: %{{y:.2f}}{'%' if is_pct else 'x'}<extra></extra>"
-                ),
-            )
-        )
-
-    apply_plotly_theme(fig, title=title, height=370)
-    fig.update_layout(barmode="group")
-    fig.update_yaxes(title_text=y_title)
-    return fig
+def _build_formatted_slice_table(
+    df_ind: pd.DataFrame,
+    metrics: List[str],
+    tickers: List[str],
+    period: str,
+) -> pd.DataFrame:
+    """Create a cleanly formatted comparison table for a subset of metrics in one period."""
+    rows = []
+    for m in metrics:
+        sub = df_ind[df_ind["Metric"] == m]
+        if sub.empty:
+            continue
+        unit = sub.iloc[0]["Unit"]
+        row_dict: Dict[str, Any] = {"Indicator": m, "Unit": unit}
+        for t in tickers:
+            val = _get_val(df_ind, m, t, period)
+            row_dict[t] = format_industry_metric_value(val, unit)
+        rows.append(row_dict)
+    return pd.DataFrame(rows)
 
 
-def render() -> None:
-    """Render Section 02 – MARKET & COMPANY ANALYSIS."""
-    fund_data = load_fundamental_comparison()
-    df_main = fund_data["df_main"]
-    df_inputs = fund_data["df_inputs"]
-    df_trends = fund_data["df_trends"]
-    notes_list = fund_data["notes"]
+def _generate_industry_insights(
+    industry_name: str,
+    df_ind: pd.DataFrame,
+    tickers: List[str],
+    company_names: Dict[str, str],
+) -> Dict[str, Any]:
+    """Generate objective, data-grounded analytical insights strictly from Excel numbers."""
+    # 1. Scale in 9M/2026 & FY 2025
+    rev_9m = {t: _get_val(df_ind, "Net Revenue", t, "9M/2026") for t in tickers}
+    npat_9m = {t: _get_val(df_ind, "Net Profit After Tax", t, "9M/2026") for t in tickers}
+    assets_9m = {t: _get_val(df_ind, "Total Assets", t, "9M/2026") for t in tickers}
+    rev_25 = {t: _get_val(df_ind, "Net Revenue", t, "2025") for t in tickers}
+    rev_21 = {t: _get_val(df_ind, "Net Revenue", t, "2021") for t in tickers}
 
-    # ==========================================================================
-    # SECTION A – SECTOR ANALYSIS (QUALITATIVE / TEXT-BASED ONLY)
-    # ==========================================================================
-    render_section_header("Section A – Qualitative Sector Analysis (Vietnamese Equity Market)")
+    rev_leader = max(tickers, key=lambda t: rev_9m[t])
+    npat_leader = max(tickers, key=lambda t: npat_9m[t])
+    asset_leader = max(tickers, key=lambda t: assets_9m[t])
 
-    st.markdown(
-        f"""
-        <div class="peach-callout">
-            <strong>Qualitative Sector Framework:</strong> Aligned with the client's moderate-risk,
-            five-year retirement mandate on the Vietnamese Stock Market, the three target sectors
-            are evaluated qualitatively across industry structure, growth drivers, opportunities,
-            risks, and outlook.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+    # 2. Profitability & efficiency in 9M/2026
+    gpm_9m = {t: _get_val(df_ind, "Gross Profit Margin (GPM, %)", t, "9M/2026") for t in tickers}
+    npm_9m = {t: _get_val(df_ind, "Net Profit Margin (NPM, %)", t, "9M/2026") for t in tickers}
+    roae_9m = {t: _get_val(df_ind, "Return on Average Equity (ROAE, %)", t, "9M/2026") for t in tickers}
+    roaa_9m = {t: _get_val(df_ind, "Return on Average Assets (ROAA, %)", t, "9M/2026") for t in tickers}
 
-    s1, s2, s3 = st.columns(3, gap="medium")
+    gpm_leader = max(tickers, key=lambda t: gpm_9m[t])
+    npm_leader = max(tickers, key=lambda t: npm_9m[t])
+    roae_leader = max(tickers, key=lambda t: roae_9m[t])
+    roaa_leader = max(tickers, key=lambda t: roaa_9m[t])
 
-    with s1:
-        _render_sector_card(
-            title="1. Healthcare & Pharmaceuticals",
-            subtitle="Defensive Essential Consumption Sector",
-            accent_color=COLORS["navy_blue"],
-            overview=(
-                "Vietnam's healthcare and pharmaceutical sector encompasses domestic drug "
-                "manufacturing, hospital distribution (ETC), and retail pharmacy channels (OTC), "
-                "serving essential medical demand with low sensitivity to macroeconomic cycles."
-            ),
-            drivers=(
-                "Demographic aging, rising household disposable income, expanding national "
-                "health insurance coverage, and growing demand for preventive care and chronic "
-                "disease treatment."
-            ),
-            opportunities=(
-                "Upgrading manufacturing facilities to international quality standards (such as "
-                "EU-GMP) enables domestic producers to compete in higher-tier hospital tender "
-                "groups and gradually substitute imported specialty medicines."
-            ),
-            risks=(
-                "Reliance on imported active pharmaceutical ingredients (APIs), exchange-rate "
-                "fluctuations affecting input costs, regulated drug-pricing caps in hospital "
-                "tenders, and competition from foreign-invested pharmaceutical peers."
-            ),
-            outlook=(
-                "Constructive and defensive over a medium-to-long-term horizon, offering "
-                "resilient cash flows and earnings stability suitable for capital preservation."
-            ),
-        )
+    # 3. Liquidity & Solvency in 9M/2026
+    cr_9m = {t: _get_val(df_ind, "Current Ratio (CR, x)", t, "9M/2026") for t in tickers}
+    da_9m = {t: _get_val(df_ind, "Debt-to-Total Assets Ratio (D/A, %)", t, "9M/2026") for t in tickers}
+    de_9m = {t: _get_val(df_ind, "Debt-to-Equity Ratio (D/E, %)", t, "9M/2026") for t in tickers}
+    icr_9m = {t: _get_val(df_ind, "Interest Coverage Ratio (ICR, x)", t, "9M/2026") for t in tickers}
 
-    with s2:
-        _render_sector_card(
-            title="2. Construction Materials",
-            subtitle="Infrastructure & Urbanization Value Chain",
-            accent_color=COLORS["sage_green"],
-            overview=(
-                "The construction materials industry supplies core inputs—including plastic pipes, "
-                "steel, cement, glass, and finishing materials—to residential housing, industrial "
-                "parks, and public infrastructure projects across Vietnam."
-            ),
-            drivers=(
-                "Ongoing urbanization, public infrastructure disbursement, industrial park "
-                "development supported by manufacturing inflows, and gradual recovery in "
-                "civil construction activity."
-            ),
-            opportunities=(
-                "Established market leaders with strong brand equity, broad dealer networks, "
-                "and disciplined working-capital management can consolidate market share and "
-                "defend margins when raw material costs normalize."
-            ),
-            risks=(
-                "Cyclicality linked to real estate construction demand, volatility in petrochemical "
-                "resin and commodity input prices, excess capacity in fragmented sub-segments, "
-                "and regional price competition."
-            ),
-            outlook=(
-                "Selective and quality-driven; financially conservative producers with low "
-                "leverage and strong pricing power are best positioned to compound earnings."
-            ),
-        )
+    cr_leader = max(tickers, key=lambda t: cr_9m[t])
+    da_lowest = min(tickers, key=lambda t: da_9m[t])
+    de_lowest = min(tickers, key=lambda t: de_9m[t])
 
-    with s3:
-        _render_sector_card(
-            title="3. Logistics",
-            subtitle="Trade, Port Operations & Supply Chain Infrastructure",
-            accent_color=COLORS["terracotta"],
-            overview=(
-                "Vietnam's logistics sector integrates seaport terminals, maritime shipping, "
-                "bonded warehousing, cold-chain facilities, and inland freight forwarding connecting "
-                "domestic industrial hubs with international trade routes."
-            ),
-            drivers=(
-                "Export-oriented manufacturing expansion, foreign direct investment (FDI) inflows, "
-                "regional free trade agreements, and continued modernization of deep-water port "
-                "and highway infrastructure."
-            ),
-            opportunities=(
-                "Deep-water port capacity expansion, integrated end-to-end supply chain services, "
-                "and digitalized customs and warehouse operations create operating leverage for "
-                "established port and logistics operators."
-            ),
-            risks=(
-                "Sensitivity to global trade slowdowns and maritime shipping disruptions, port "
-                "tariff competition, substantial capital expenditure requirements, and fuel or "
-                "energy cost fluctuations."
-            ),
-            outlook=(
-                "Structurally supported over the medium term by Vietnam's integration into global "
-                "supply chains, though exposed to periodic external trade cyclicality."
-            ),
-        )
+    # 4. Valuation in 9M/2026
+    pe_9m = {t: _get_val(df_ind, "Price-to-Earnings Ratio (P/E, x)", t, "9M/2026") for t in tickers}
+    pb_9m = {t: _get_val(df_ind, "Price-to-Book Value Ratio (P/B, x)", t, "9M/2026") for t in tickers}
+    eps_9m = {t: _get_val(df_ind, "Earnings per Share (EPS, VND)", t, "9M/2026") for t in tickers}
+    bvps_9m = {t: _get_val(df_ind, "Book Value per Share (BVPS, VND)", t, "9M/2026") for t in tickers}
 
-    # ==========================================================================
-    # SECTION B – COMPANY FINANCIAL COMPARISON (BMP vs. DNP vs. TDH)
-    # ==========================================================================
-    render_section_header("Section B – Company Financial Comparison (BMP vs. DNP vs. TDH)")
+    pe_low = min(tickers, key=lambda t: pe_9m[t])
+    pe_high = max(tickers, key=lambda t: pe_9m[t])
+    pb_low = min(tickers, key=lambda t: pb_9m[t])
+    pb_high = max(tickers, key=lambda t: pb_9m[t])
 
-    ctrl_left, ctrl_right = st.columns([1.1, 2.2], gap="large")
-    with ctrl_left:
-        selected_period = st.selectbox(
-            label="Select Reporting Period (Table & Snapshot Charts)",
-            options=["FY2025", "9M 2026 (Annualized)"],
-            index=0,
-            help=(
-                "Only BMP has 9M 2026 data in BMP_DNP_TDH_Comparison.xlsx. "
-                "DNP and TDH end at FY2025 and display N/A for 9M 2026."
-            ),
-        )
-    with ctrl_right:
-        st.info(
-            "**Source Data Rule (`BMP_DNP_TDH_Comparison.xlsx`):** Only **BMP** has **9M 2026** "
-            "data (annualized ×12/9 for ROE/ROA). **DNP** and **TDH** files end at **FY2025**; "
-            "all missing figures are strictly displayed as **N/A** and never estimated."
-        )
+    # 5. Full-year revenue change 2021 -> 2025
+    rev_growth_21_25 = {
+        t: ((rev_25[t] - rev_21[t]) / rev_21[t] * 100.0) if rev_21[t] else np.nan
+        for t in tickers
+    }
+    fastest_rev_21_25 = max(tickers, key=lambda t: rev_growth_21_25[t])
 
-    period_key = "FY2025" if selected_period == "FY2025" else "9M2026"
+    # 6. Flag zero or extreme figures across all periods
+    validation_flags: List[str] = []
+    for _, row in df_ind.iterrows():
+        t = row["Ticker"]
+        m = row["Metric"]
+        u = row["Unit"]
+        for p in INDUSTRY_REPORTING_PERIODS:
+            val = row[p]
+            if pd.isna(val):
+                validation_flags.append(f"**{t} – {m} ({p})**: Missing value (`NaN`).")
+            elif val == 0:
+                validation_flags.append(
+                    f"**{t} – {m} ({p})**: Reported as `0` (verify whether zero interest expense or zero debt balance applies)."
+                )
+            elif u == "x" and val >= 1000:
+                validation_flags.append(
+                    f"**{t} – {m} ({p})**: Extreme multiple (`{val:,.2f}x`), typically caused by minimal denominator (e.g., negligible interest expense)."
+                )
+            elif "P/E" in m and val >= 100:
+                validation_flags.append(
+                    f"**{t} – {m} ({p})**: Elevated P/E (`{val:,.2f}x`), reflecting depressed trailing earnings in that period."
+                )
 
-    # --------------------------------------------------------------------------
-    # 1. Financial Comparison Table (5 Analysis Groups)
-    # --------------------------------------------------------------------------
-    st.markdown("#### 1. Multi-Dimensional Financial Comparison Table")
-
-    leader_col = "FY2025_Leader" if period_key == "FY2025" else "9M2026_Leader"
-    table_df = pd.DataFrame(
-        {
-            "Analysis Group": df_main["Group"],
-            "Metric": df_main["Metric"],
-            "Workbook Formula": df_main["Formula"],
-            "Better When": df_main["Better_When"],
-            f"BMP ({selected_period})": df_main[f"BMP_{period_key}"],
-            f"DNP ({selected_period})": df_main[f"DNP_{period_key}"],
-            f"TDH ({selected_period})": df_main[f"TDH_{period_key}"],
-            "Period Leader (All 3 Available)": df_main[leader_col],
-        }
-    )
-    st.dataframe(table_df, use_container_width=True, hide_index=True)
-
-    # --------------------------------------------------------------------------
-    # 2. Multi-Year Revenue & Net Income Trends (2021 – 2025)
-    # --------------------------------------------------------------------------
-    st.markdown("#### 2. Multi-Year Revenue & Net Income Trends (2021 – 2025)")
-
-    rev_df = df_inputs[df_inputs["Item"] == "Net Revenue"].copy()
-    ni_df = df_inputs[df_inputs["Item"] == "Net Income"].copy()
-    for yr in ["2021", "2022", "2023", "2024", "2025", "9M 2026"]:
-        rev_df[yr] = rev_df[yr] / 1e9
-        ni_df[yr] = ni_df[yr] / 1e9
-
-    tr1, tr2 = st.columns(2, gap="medium")
-    with tr1:
-        fig_rev = _build_trend_figure(
-            df_series=rev_df,
-            title="Net Revenue Trend (2021 – 2025, VND Billion)",
-            y_title="Net Revenue (VND Billion)",
-        )
-        st.plotly_chart(fig_rev, use_container_width=True)
-    with tr2:
-        fig_ni = _build_trend_figure(
-            df_series=ni_df,
-            title="Net Income Trend (2021 – 2025, VND Billion)",
-            y_title="Net Income (VND Billion)",
-        )
-        st.plotly_chart(fig_ni, use_container_width=True)
-
-    st.caption(
-        "Note: 2021–2025 full-year figures are plotted for apples-to-apples comparability across "
-        "BMP, DNP, and TDH. In 9M 2026 (unannualized), BMP reported Net Revenue of VND 4,310.89 bn "
-        "and Net Income of VND 990.48 bn; DNP and TDH have no 9M 2026 data (N/A)."
-    )
-
-    # --------------------------------------------------------------------------
-    # 3. Profitability, ROE/ROA & Financial Safety Charts (Dropdown-Controlled)
-    # --------------------------------------------------------------------------
-    st.markdown(f"#### 3. Profitability, Return on Capital & Financial Safety ({selected_period})")
-
-    ch1, ch2 = st.columns(2, gap="medium")
-    with ch1:
-        fig_prof = _build_grouped_metric_figure(
-            df_main=df_main,
-            metrics=["Gross margin", "Net margin"],
-            period_key=period_key,
-            title=f"Profitability Comparison: Margins ({selected_period})",
-            y_title="Margin (%)",
-            is_pct=True,
-        )
-        st.plotly_chart(fig_prof, use_container_width=True)
-
-    with ch2:
-        fig_roe_roa = _build_grouped_metric_figure(
-            df_main=df_main,
-            metrics=["ROE", "ROA"],
-            period_key=period_key,
-            title=f"ROE & ROA Comparison ({selected_period})",
-            y_title="Return (%)",
-            is_pct=True,
-        )
-        st.plotly_chart(fig_roe_roa, use_container_width=True)
-
-    ch3, ch4 = st.columns([1.35, 1.0], gap="medium")
-    with ch3:
-        fig_safety = _build_grouped_metric_figure(
-            df_main=df_main,
-            metrics=["Total liabilities / Equity", "Current ratio"],
-            period_key=period_key,
-            title=f"Financial Safety: Leverage & Liquidity ({selected_period})",
-            y_title="Ratio (x)",
-            is_pct=False,
-        )
-        st.plotly_chart(fig_safety, use_container_width=True)
-
-    with ch4:
-        bmp_ic = df_main.loc[df_main["Metric"] == "Interest coverage", f"BMP_{period_key}"].iloc[0]
-        dnp_ic = df_main.loc[df_main["Metric"] == "Interest coverage", f"DNP_{period_key}"].iloc[0]
-        tdh_ic = df_main.loc[df_main["Metric"] == "Interest coverage", f"TDH_{period_key}"].iloc[0]
-
-        bmp_cfo = df_main.loc[df_main["Metric"] == "CFO / Net income", f"BMP_{period_key}"].iloc[0]
-        dnp_cfo = df_main.loc[df_main["Metric"] == "CFO / Net income", f"DNP_{period_key}"].iloc[0]
-        tdh_cfo = df_main.loc[df_main["Metric"] == "CFO / Net income", f"TDH_{period_key}"].iloc[0]
-
-        bmp_fcf = df_main.loc[df_main["Metric"] == "Free cash flow (FCF), VND bn", f"BMP_{period_key}"].iloc[0]
-        dnp_fcf = df_main.loc[df_main["Metric"] == "Free cash flow (FCF), VND bn", f"DNP_{period_key}"].iloc[0]
-        tdh_fcf = df_main.loc[df_main["Metric"] == "Free cash flow (FCF), VND bn", f"TDH_{period_key}"].iloc[0]
-
-        st.markdown(
-            f"""
-            <div style="
-                background-color: {COLORS['white']};
-                border: 1px solid {COLORS['border_subtle']};
-                border-top: 4px solid {COLORS['navy_blue']};
-                border-radius: 14px;
-                padding: 1.05rem 1.15rem;
-                box-shadow: 0 4px 14px rgba(60, 65, 91, 0.06);
-                font-size: 0.86rem;
-                line-height: 1.55;
-                color: {COLORS['navy_blue']};
-                height: 100%;
-            ">
-                <div style="font-size: 0.98rem; font-weight: 700; margin-bottom: 0.55rem;">
-                    Interest Coverage, Cash Flow &amp; Valuation ({selected_period})
-                </div>
-                <p style="margin-bottom: 0.5rem;">
-                    <strong>Interest Coverage (EBIT / Interest):</strong><br>
-                    &bull; <b>BMP:</b> {bmp_ic} <i>(unreliable — driven by minimal VND 13.86M FY2025 / VND 3.74M 9M 2026 interest expense)</i><br>
-                    &bull; <b>DNP:</b> {dnp_ic} &nbsp;|&nbsp; <b>TDH:</b> {tdh_ic}
-                </p>
-                <p style="margin-bottom: 0.5rem;">
-                    <strong>Cash Flow Quality (CFO / Net Income &amp; FCF):</strong><br>
-                    &bull; <b>BMP:</b> CFO/NI = {bmp_cfo} | FCF = {bmp_fcf} <i>(no 2025/2026 CAPEX in source)</i><br>
-                    &bull; <b>DNP:</b> CFO/NI = {dnp_cfo} | FCF = {dnp_fcf} VND bn<br>
-                    &bull; <b>TDH:</b> CFO/NI = {tdh_cfo} | FCF = {tdh_fcf} VND bn
-                </p>
-                <p style="margin-bottom: 0;">
-                    <strong>Valuation (P/E):</strong> <b>N/A</b> for BMP, DNP, and TDH — no reference share
-                    price or reliable share count is available in the source workbook.
-                </p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    # --------------------------------------------------------------------------
-    # 4. Objective Financial Interpretation (Strengths & Weaknesses)
-    # --------------------------------------------------------------------------
-    st.markdown("#### 4. Objective Financial Interpretation — Strengths & Weaknesses")
-
-    i1, i2, i3 = st.columns(3, gap="medium")
-    with i1:
-        st.markdown(
-            f"""
-            <div style="
-                background-color: {COLORS['white']};
-                border: 1px solid {COLORS['border_subtle']};
-                border-top: 4px solid {COMPANY_COLORS['BMP']};
-                border-radius: 14px;
-                padding: 1.05rem 1.15rem;
-                box-shadow: 0 4px 14px rgba(60, 65, 91, 0.06);
-                font-size: 0.87rem;
-                line-height: 1.58;
-                height: 100%;
-            ">
-                <div style="font-size: 1.0rem; font-weight: 700; color: {COLORS['navy_blue']}; margin-bottom: 0.45rem;">
-                    BMP — Profitability &amp; Balance-Sheet Quality Leader
-                </div>
-                <p style="margin-bottom: 0.5rem;">
-                    <strong>Strengths:</strong> Leads 7 of 10 complete FY2025 metrics, delivering
-                    superior Gross Margin (46.1%), Net Margin (22.3%), ROE (44.0%), and ROA (37.4%).
-                    Maintains minimal debt (0.17x Liabilities/Equity) and strong liquidity (5.70x
-                    Current Ratio), sustained into 9M 2026 (43.9% gross margin, 43.7% annualized ROE).
-                </p>
-                <p style="margin-bottom: 0;">
-                    <strong>Weaknesses &amp; Caveats:</strong> Revenue CAGR (2021–2025) is modest at
-                    4.9% (54.7% Net Income CAGR reflects recovery from a compressed 2021 profit base).
-                    FCF is N/A after 2023 due to missing CAPEX inputs, and 9M 2026 OCF requires source
-                    verification.
-                </p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    with i2:
-        st.markdown(
-            f"""
-            <div style="
-                background-color: {COLORS['white']};
-                border: 1px solid {COLORS['border_subtle']};
-                border-top: 4px solid {COMPANY_COLORS['DNP']};
-                border-radius: 14px;
-                padding: 1.05rem 1.15rem;
-                box-shadow: 0 4px 14px rgba(60, 65, 91, 0.06);
-                font-size: 0.87rem;
-                line-height: 1.58;
-                height: 100%;
-            ">
-                <div style="font-size: 1.0rem; font-weight: 700; color: {COLORS['navy_blue']}; margin-bottom: 0.45rem;">
-                    DNP — Top-Line Scale &amp; Growth, High Leverage Risk
-                </div>
-                <p style="margin-bottom: 0.5rem;">
-                    <strong>Strengths:</strong> Largest revenue scale (VND 9,504.30 bn in FY2025) and
-                    highest 2021–2025 growth rates (11.1% Revenue CAGR; 82.0% Net Income CAGR from a
-                    small VND 22.75 bn 2021 earnings base), with positive FY2025 operating cash flow
-                    conversion (2.23x CFO/Net Income).
-                </p>
-                <p style="margin-bottom: 0;">
-                    <strong>Weaknesses &amp; Risks:</strong> Highest headline growth does <i>not</i>
-                    make DNP the best moderate-risk investment: net margin is thin (2.6%), ROE is
-                    low (4.0%), leverage is elevated (2.00x Liabilities/Equity), FY2025 EBIT covers
-                    only 0.54x of interest expense, and heavy CAPEX pushed FCF to –VND 842.04 bn.
-                </p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    with i3:
-        st.markdown(
-            f"""
-            <div style="
-                background-color: {COLORS['white']};
-                border: 1px solid {COLORS['border_subtle']};
-                border-top: 4px solid {COMPANY_COLORS['TDH']};
-                border-radius: 14px;
-                padding: 1.05rem 1.15rem;
-                box-shadow: 0 4px 14px rgba(60, 65, 91, 0.06);
-                font-size: 0.87rem;
-                line-height: 1.58;
-                height: 100%;
-            ">
-                <div style="font-size: 1.0rem; font-weight: 700; color: {COLORS['navy_blue']}; margin-bottom: 0.45rem;">
-                    TDH — Contracting Revenue &amp; Thin Profitability
-                </div>
-                <p style="margin-bottom: 0.5rem;">
-                    <strong>Strengths:</strong> Moderate balance-sheet leverage (0.76x Liabilities/Equity),
-                    adequate current liquidity (2.08x Current Ratio), and positive FY2025 CFO/Net
-                    Income (3.53x) alongside positive FCF (VND 24.73 bn).
-                </p>
-                <p style="margin-bottom: 0;">
-                    <strong>Weaknesses &amp; Caveats:</strong> Smallest revenue base (VND 476.31 bn
-                    in FY2025) with multi-year contraction (–14.6% Revenue CAGR and –15.3% Net Income
-                    CAGR from 2021 to 2025, including a 2023 net loss), thin FY2025 margins (1.6% net
-                    margin, 2.8% ROE), and unaudited/OCR-flagged source lines.
-                </p>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    # --------------------------------------------------------------------------
-    # 5. Workbook Caveats & Source Data Explorers (Notes & Caveats + Inputs)
-    # --------------------------------------------------------------------------
-    st.markdown("#### 5. Data Limitations & Methodology Caveats (`Notes & Caveats` Sheet)")
-
-    limitations_lines = [
-        line for line in notes_list if line.startswith("•") or line[:2] in {"1.", "2.", "3."}
+    bullets = [
+        (
+            f"**Scale vs. Efficiency ({industry_name}):** **{rev_leader}** ({company_names[rev_leader]}) leads on top-line and bottom-line scale in 9M/2026 "
+            f"(Net Revenue: **{rev_9m[rev_leader]:,.0f} VND bn**; NPAT: **{npat_9m[npat_leader]:,.0f} VND bn**; Total Assets: **{assets_9m[asset_leader]:,.0f} VND bn**). "
+            f"However, scale does not automatically translate into the highest capital efficiency: **{gpm_leader}** leads Gross Profit Margin (**{gpm_9m[gpm_leader]:.2f}%**), "
+            f"**{npm_leader}** leads Net Profit Margin (**{npm_9m[npm_leader]:.2f}%**), and **{roae_leader}** leads ROAE (**{roae_9m[roae_leader]:.2f}%**) and ROAA (**{roaa_9m[roaa_leader]:.2f}%**) in 9M/2026."
+        ),
+        (
+            f"**Liquidity Position:** **{cr_leader}** maintains the highest short-term liquidity buffer in 9M/2026 with a Current Ratio of **{cr_9m[cr_leader]:.2f}x**, "
+            f"compared with "
+            + ", ".join(f"**{t}** ({cr_9m[t]:.2f}x)" for t in tickers if t != cr_leader)
+            + "."
+        ),
+        (
+            f"**Debt Structure & Solvency:** **{da_lowest}** exhibits the lowest Debt-to-Total Assets ratio in 9M/2026 (**{da_9m[da_lowest]:.2f}%**), while **{de_lowest}** carries the lowest Debt-to-Equity ratio (**{de_9m[de_lowest]:.2f}%**). "
+            f"Across the peer group in 9M/2026, D/E ranges from **{min(de_9m.values()):.2f}%** to **{max(de_9m.values()):.2f}%**, and ICR stands at "
+            + ", ".join(f"**{t}**: {icr_9m[t]:,.2f}x" for t in tickers)
+            + "."
+        ),
+        (
+            f"**Market Valuation & Per-Share Metrics (9M/2026):** Trailing P/E multiples span from **{pe_low}** (**{pe_9m[pe_low]:.2f}x**) to **{pe_high}** (**{pe_9m[pe_high]:.2f}x**), "
+            f"while P/B multiples range from **{pb_low}** (**{pb_9m[pb_low]:.2f}x**) to **{pb_high}** (**{pb_9m[pb_high]:.2f}x**). "
+            f"Trailing 4-quarter EPS is highest at **{max(tickers, key=lambda t: eps_9m[t])}** (**{max(eps_9m.values()):,.0f} VND**), and BVPS is highest at **{max(tickers, key=lambda t: bvps_9m[t])}** (**{max(bvps_9m.values()):,.0f} VND**)."
+        ),
+        (
+            f"**Multi-Year Trajectory (FY 2021 – FY 2025 & 9M/2026):** Over the full-year 2021–2025 window, **{fastest_rev_21_25}** recorded the largest cumulative Net Revenue expansion "
+            f"(**{rev_growth_21_25[fastest_rev_21_25]:+.1f}%**, from {rev_21[fastest_rev_21_25]:,.0f} to {rev_25[fastest_rev_21_25]:,.0f} VND bn). "
+            f"Note that 9M/2026 figures reflect three quarters (Q1–Q3/2026) and are kept unannualized for direct comparison."
+        ),
     ]
-    formatted_notes = "<br>".join(
-        [
-            f"<strong>{line}</strong>" if line[:2] in {"1.", "2.", "3."} else f"&nbsp;&nbsp;{line}"
-            for line in limitations_lines
-        ]
-    )
-    st.markdown(
-        f"""
-        <div style="
-            background-color: {COLORS['bg_tint']};
-            border: 1px solid {COLORS['border_subtle']};
-            border-left: 5px solid {COLORS['terracotta']};
-            border-radius: 12px;
-            padding: 1.0rem 1.2rem;
-            font-size: 0.85rem;
-            line-height: 1.62;
-            color: {COLORS['navy_blue']};
-            margin-bottom: 0.85rem;
-        ">
-            {formatted_notes}
-        </div>
-        """,
-        unsafe_allow_html=True,
+
+    return {
+        "bullets": bullets,
+        "validation_flags": validation_flags,
+    }
+
+
+def render_page() -> None:
+    """Render Section 02 – Market & Company Analysis."""
+    dataset = load_industry_comparison()
+    source_file = dataset["source_file"]
+
+    st.title("Section 02 – Market & Company Analysis")
+    st.caption(
+        f"Source: `{source_file}` | Interactive cross-company peer benchmarking across 3 industries "
+        f"(FY 2021–2025 full-year figures and unannualized 9M/2026 Q1–Q3 figures)."
     )
 
-    with st.expander("Inspect Underlying Workbook Worksheets (`Inputs` & `Trends 2021-9M2026`)"):
-        st.markdown("**Sheet: `Trends 2021-9M2026` (Standardized Multi-Year Ratios)**")
-        trends_display = df_trends.copy()
-        for col in ["2021", "2022", "2023", "2024", "2025", "9M 2026"]:
-            trends_display[col] = trends_display[col].map(
-                lambda x: "N/A" if pd.isna(x) else f"{float(x):,.4f}"
-            )
-        st.dataframe(trends_display, use_container_width=True, hide_index=True)
+    # -------------------------------------------------------------------------
+    # Industry Selection Control (3 highlighted buttons; default = Healthcare)
+    # -------------------------------------------------------------------------
+    if "s02_selected_industry" not in st.session_state:
+        st.session_state["s02_selected_industry"] = INDUSTRY_ORDER[0]
 
-        st.markdown("**Sheet: `Inputs` (Raw Financial Statement Line Items in Full VND)**")
-        inputs_display = df_inputs[["Ticker", "Item", "2021", "2022", "2023", "2024", "2025", "9M 2026"]].copy()
-        for col in ["2021", "2022", "2023", "2024", "2025", "9M 2026"]:
-            inputs_display[col] = inputs_display[col].map(
-                lambda x: "N/A" if pd.isna(x) else f"{float(x):,.0f}"
+    btn_cols = st.columns(3)
+    for idx, industry_name in enumerate(INDUSTRY_ORDER):
+        cfg = INDUSTRY_COMPANIES[industry_name]
+        tickers_str = " · ".join(cfg["tickers"])
+        is_selected = st.session_state["s02_selected_industry"] == industry_name
+        btn_label = f"{'✓ ' if is_selected else ''}{industry_name} ({tickers_str})"
+        with btn_cols[idx]:
+            if st.button(
+                btn_label,
+                key=f"s02_ind_btn_{idx}",
+                type="primary" if is_selected else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["s02_selected_industry"] = industry_name
+                st.rerun()
+
+    selected_industry: str = st.session_state["s02_selected_industry"]
+    ind_cfg = INDUSTRY_COMPANIES[selected_industry]
+    tickers: List[str] = ind_cfg["tickers"]
+    company_names: Dict[str, str] = ind_cfg["company_names"]
+    colors: Dict[str, str] = ind_cfg["colors"]
+    holding_ticker: str = ind_cfg["portfolio_holding"]
+    df_ind: pd.DataFrame = dataset["by_industry"][selected_industry]
+    sheet_meta: Dict[str, str] = dataset["sheet_meta"][selected_industry]
+
+    st.divider()
+
+    # -------------------------------------------------------------------------
+    # Section A – Industry Overview
+    # -------------------------------------------------------------------------
+    st.subheader(f"Section A – Industry Overview: {selected_industry}")
+    st.caption(
+        f"Worksheet: `{sheet_meta['sheet']}` | Companies: **{', '.join(tickers)}** | "
+        "Latest Reporting Period: **9M/2026 (Q1–Q3/2026 Cumulative, Unannualized)**"
+    )
+
+    overview_kpis = [
+        ("Net Revenue", "VND bn"),
+        ("Net Profit After Tax", "VND bn"),
+        ("Gross Profit Margin (GPM, %)", "%"),
+        ("Net Profit Margin (NPM, %)", "%"),
+        ("Return on Average Equity (ROAE, %)", "%"),
+        ("Current Ratio (CR, x)", "x"),
+    ]
+
+    card_cols = st.columns(3)
+    for idx, ticker in enumerate(tickers):
+        with card_cols[idx]:
+            with st.container(border=True):
+                is_holding = ticker == holding_ticker
+                weight_pct = APPROVED_WEIGHTS.get(ticker, 0.0) * 100.0
+                badge_html = (
+                    f"<span style='background-color:{colors[ticker]};color:#FFFFFF;"
+                    f"padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;'>"
+                    f"Portfolio Holding ({weight_pct:.1f}%)</span>"
+                    if is_holding
+                    else "<span style='background-color:#E2E8F0;color:#334155;"
+                    "padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;'>"
+                    "Industry Peer</span>"
+                )
+                st.markdown(
+                    f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
+                    f"<span style='font-size:20px;font-weight:700;color:{colors[ticker]};'>{ticker}</span>"
+                    f"{badge_html}</div>"
+                    f"<div style='font-size:13px;color:#475569;margin-bottom:6px;'>{company_names[ticker]}</div>"
+                    f"<div style='font-size:11px;color:#64748B;margin-bottom:8px;'>Latest Period: <b>9M/2026 (Q1–Q3)</b></div>",
+                    unsafe_allow_html=True,
+                )
+
+                # 2 rows x 3 mini-metrics per company card
+                for row_start in (0, 3):
+                    mini_cols = st.columns(3)
+                    for k_offset in range(3):
+                        m_label, m_unit = overview_kpis[row_start + k_offset]
+                        raw_v = _get_val(df_ind, m_label, ticker, "9M/2026")
+                        fmt_v = format_industry_metric_value(raw_v, m_unit)
+                        short_name = (
+                            m_label.replace("Gross Profit Margin (GPM, %)", "GPM")
+                            .replace("Net Profit Margin (NPM, %)", "NPM")
+                            .replace("Return on Average Equity (ROAE, %)", "ROAE")
+                            .replace("Current Ratio (CR, x)", "Current Ratio")
+                            .replace("Net Profit After Tax", "NPAT")
+                        )
+                        unit_tag = f" ({m_unit})" if m_unit == "VND bn" else ""
+                        with mini_cols[k_offset]:
+                            st.metric(
+                                label=f"{short_name}{unit_tag}",
+                                value=fmt_v,
+                            )
+
+    st.divider()
+
+    # -------------------------------------------------------------------------
+    # Section B – Financial Performance Comparison
+    # -------------------------------------------------------------------------
+    st.subheader("Section B – Financial Performance Comparison (VND billion)")
+    perf_ctrl_col1, perf_ctrl_col2 = st.columns([1.4, 2.6])
+    with perf_ctrl_col1:
+        perf_period = st.selectbox(
+            "Select Reporting Period (Financial Scale)",
+            options=INDUSTRY_REPORTING_PERIODS,
+            index=len(INDUSTRY_REPORTING_PERIODS) - 1,
+            key="s02_perf_period",
+        )
+    with perf_ctrl_col2:
+        st.info(
+            f"Showing **{PERIOD_DISPLAY_LABELS[perf_period]}** in **VND billion**. "
+            + (
+                "9M/2026 reflects cumulative Q1–Q3/2026 performance and is not annualized."
+                if perf_period == "9M/2026"
+                else "Full-year audited/reported financial figures."
             )
-        st.dataframe(inputs_display, use_container_width=True, hide_index=True)
+        )
+
+    perf_metrics = [
+        ("Net Revenue", f"1. Net Revenue ({perf_period})"),
+        ("Gross Profit", f"2. Gross Profit ({perf_period})"),
+        ("Net Profit After Tax", f"3. Net Profit After Tax ({perf_period})"),
+        ("Total Assets", f"4. Total Assets ({perf_period})"),
+    ]
+    b_row1 = st.columns(2)
+    b_row2 = st.columns(2)
+    b_grid = [b_row1[0], b_row1[1], b_row2[0], b_row2[1]]
+    for idx, (m_name, c_title) in enumerate(perf_metrics):
+        with b_grid[idx]:
+            fig_b = _make_period_bar_chart(
+                df_ind=df_ind,
+                metric_label=m_name,
+                unit="VND bn",
+                tickers=tickers,
+                colors=colors,
+                period=perf_period,
+                chart_title=c_title,
+            )
+            st.plotly_chart(fig_b, use_container_width=True)
+
+    st.divider()
+
+    # -------------------------------------------------------------------------
+    # Section C – Profitability Analysis (2021 – 9M/2026)
+    # -------------------------------------------------------------------------
+    st.subheader("Section C – Profitability Analysis (2021 – 9M/2026)")
+    st.caption(
+        "Multi-year profitability trajectory across FY 2021–2025 and 9M/2026 (Q1–Q3, Unannualized). "
+        "Note: ROAE and ROAA in 9M/2026 reflect 9-month unannualized return ratios as reported in Excel."
+    )
+
+    prof_metrics = [
+        ("Gross Profit Margin (GPM, %)", "Gross Profit Margin (GPM, %)"),
+        ("Net Profit Margin (NPM, %)", "Net Profit Margin (NPM, %)"),
+        ("Return on Average Equity (ROAE, %)", "Return on Average Equity (ROAE, %)"),
+        ("Return on Average Assets (ROAA, %)", "Return on Average Assets (ROAA, %)"),
+    ]
+    c_row1 = st.columns(2)
+    c_row2 = st.columns(2)
+    c_grid = [c_row1[0], c_row1[1], c_row2[0], c_row2[1]]
+    for idx, (m_name, c_title) in enumerate(prof_metrics):
+        with c_grid[idx]:
+            fig_c = _make_trend_line_chart(
+                df_ind=df_ind,
+                metric_label=m_name,
+                unit="%",
+                tickers=tickers,
+                colors=colors,
+                chart_title=c_title,
+            )
+            st.plotly_chart(fig_c, use_container_width=True)
+
+    # Multi-period profitability comparison table (all 4 ratios x 3 companies)
+    prof_table_rows = []
+    for m_name, _ in prof_metrics:
+        for t in tickers:
+            r_obj: Dict[str, Any] = {"Profitability Ratio": m_name, "Company": t}
+            for p in INDUSTRY_REPORTING_PERIODS:
+                r_obj[p] = format_industry_metric_value(
+                    _get_val(df_ind, m_name, t, p), "%"
+                )
+            prof_table_rows.append(r_obj)
+    st.dataframe(
+        pd.DataFrame(prof_table_rows),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    st.divider()
+
+    # -------------------------------------------------------------------------
+    # Section D – Liquidity & Solvency Analysis
+    # -------------------------------------------------------------------------
+    st.subheader("Section D – Liquidity & Solvency Analysis")
+    solv_ctrl1, solv_ctrl2 = st.columns([1.4, 2.6])
+    with solv_ctrl1:
+        solv_period = st.selectbox(
+            "Select Reporting Period (Liquidity & Solvency)",
+            options=INDUSTRY_REPORTING_PERIODS,
+            index=len(INDUSTRY_REPORTING_PERIODS) - 1,
+            key="s02_solv_period",
+        )
+    with solv_ctrl2:
+        st.caption(
+            "**Unit & Directionality Note:** Current Ratio (CR) and Interest Coverage Ratio (ICR) are "
+            "measured in **multiples (x)**, whereas Debt-to-Total Assets (D/A) and Debt-to-Equity (D/E) are "
+            "measured in **percentages (%)**. Higher CR and ICR indicate stronger short-term liquidity and "
+            "interest-servicing capacity (though very high CR may also reflect conservative working-capital deployment), "
+            "whereas **lower D/A and D/E** indicate lower financial leverage and a more conservative balance sheet."
+        )
+
+    d_row1 = st.columns(2)
+    with d_row1[0]:
+        st.plotly_chart(
+            _make_period_bar_chart(
+                df_ind=df_ind,
+                metric_label="Current Ratio (CR, x)",
+                unit="x",
+                tickers=tickers,
+                colors=colors,
+                period=solv_period,
+                chart_title=f"Current Ratio (CR, x) – {solv_period}",
+            ),
+            use_container_width=True,
+        )
+    with d_row1[1]:
+        # Handle extreme ICR dispersion cleanly (e.g., BMP > 100,000x vs peers)
+        icr_vals = [_get_val(df_ind, "Interest Coverage Ratio (ICR, x)", t, solv_period) for t in tickers]
+        pos_icr = [v for v in icr_vals if pd.notna(v) and v > 0]
+        use_log_icr = len(pos_icr) >= 2 and (max(pos_icr) / min(pos_icr) > 50)
+        fig_icr = _make_period_bar_chart(
+            df_ind=df_ind,
+            metric_label="Interest Coverage Ratio (ICR, x)",
+            unit="x",
+            tickers=tickers,
+            colors=colors,
+            period=solv_period,
+            chart_title=(
+                f"Interest Coverage Ratio (ICR, x) – {solv_period}"
+                + (" [Log Scale]" if use_log_icr else "")
+            ),
+        )
+        if use_log_icr:
+            fig_icr.update_yaxes(type="log", range=None)
+        st.plotly_chart(fig_icr, use_container_width=True)
+
+    d_row2 = st.columns(2)
+    with d_row2[0]:
+        st.plotly_chart(
+            _make_period_bar_chart(
+                df_ind=df_ind,
+                metric_label="Debt-to-Total Assets Ratio (D/A, %)",
+                unit="%",
+                tickers=tickers,
+                colors=colors,
+                period=solv_period,
+                chart_title=f"Debt-to-Total Assets Ratio (D/A, %) – {solv_period}",
+            ),
+            use_container_width=True,
+        )
+    with d_row2[1]:
+        st.plotly_chart(
+            _make_period_bar_chart(
+                df_ind=df_ind,
+                metric_label="Debt-to-Equity Ratio (D/E, %)",
+                unit="%",
+                tickers=tickers,
+                colors=colors,
+                period=solv_period,
+                chart_title=f"Debt-to-Equity Ratio (D/E, %) – {solv_period}",
+            ),
+            use_container_width=True,
+        )
+
+    df_solv_tbl = _build_formatted_slice_table(
+        df_ind=df_ind,
+        metrics=[
+            "Current Ratio (CR, x)",
+            "Interest Coverage Ratio (ICR, x)",
+            "Debt-to-Total Assets Ratio (D/A, %)",
+            "Debt-to-Equity Ratio (D/E, %)",
+        ],
+        tickers=tickers,
+        period=solv_period,
+    )
+    st.dataframe(df_solv_tbl, use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    # -------------------------------------------------------------------------
+    # Section E – Market Valuation & Per-Share Indicators
+    # -------------------------------------------------------------------------
+    st.subheader("Section E – Market Valuation & Per-Share Indicators")
+    val_ctrl1, val_ctrl2 = st.columns([1.4, 2.6])
+    with val_ctrl1:
+        val_period = st.selectbox(
+            "Select Reporting Period (Valuation & Per-Share)",
+            options=INDUSTRY_REPORTING_PERIODS,
+            index=len(INDUSTRY_REPORTING_PERIODS) - 1,
+            key="s02_val_period",
+        )
+    with val_ctrl2:
+        st.caption(
+            "**Valuation Interpretation Note:** P/E and P/B are expressed in **multiples (x)**, while EPS "
+            "(trailing 4 quarters) and BVPS are expressed in **VND/share**. A lower P/E or P/B multiple does "
+            "not automatically indicate undervaluation—multiples must be assessed alongside ROAE, earnings "
+            "growth consistency, and leverage risk."
+        )
+
+    e_row1 = st.columns(2)
+    with e_row1[0]:
+        st.plotly_chart(
+            _make_period_bar_chart(
+                df_ind=df_ind,
+                metric_label="Price-to-Earnings Ratio (P/E, x)",
+                unit="x",
+                tickers=tickers,
+                colors=colors,
+                period=val_period,
+                chart_title=f"Price-to-Earnings Ratio (P/E, x) – {val_period}",
+            ),
+            use_container_width=True,
+        )
+    with e_row1[1]:
+        st.plotly_chart(
+            _make_period_bar_chart(
+                df_ind=df_ind,
+                metric_label="Price-to-Book Value Ratio (P/B, x)",
+                unit="x",
+                tickers=tickers,
+                colors=colors,
+                period=val_period,
+                chart_title=f"Price-to-Book Value Ratio (P/B, x) – {val_period}",
+            ),
+            use_container_width=True,
+        )
+
+    e_row2 = st.columns(2)
+    with e_row2[0]:
+        st.plotly_chart(
+            _make_period_bar_chart(
+                df_ind=df_ind,
+                metric_label="Earnings per Share (EPS, VND)",
+                unit="VND",
+                tickers=tickers,
+                colors=colors,
+                period=val_period,
+                chart_title=f"Earnings per Share (EPS, VND) – {val_period}",
+            ),
+            use_container_width=True,
+        )
+    with e_row2[1]:
+        st.plotly_chart(
+            _make_period_bar_chart(
+                df_ind=df_ind,
+                metric_label="Book Value per Share (BVPS, VND)",
+                unit="VND",
+                tickers=tickers,
+                colors=colors,
+                period=val_period,
+                chart_title=f"Book Value per Share (BVPS, VND) – {val_period}",
+            ),
+            use_container_width=True,
+        )
+
+    df_val_tbl = _build_formatted_slice_table(
+        df_ind=df_ind,
+        metrics=[
+            "Price-to-Earnings Ratio (P/E, x)",
+            "Price-to-Book Value Ratio (P/B, x)",
+            "Earnings per Share (EPS, VND)",
+            "Book Value per Share (BVPS, VND)",
+        ],
+        tickers=tickers,
+        period=val_period,
+    )
+    st.dataframe(df_val_tbl, use_container_width=True, hide_index=True)
+
+    st.divider()
+
+    # -------------------------------------------------------------------------
+    # Section F – Detailed Financial Comparison Table (All 18 Indicators)
+    # -------------------------------------------------------------------------
+    st.subheader("Section F – Detailed Financial Comparison Table (All 18 Indicators)")
+    f_ctrl1, f_ctrl2 = st.columns([1.4, 2.6])
+    with f_ctrl1:
+        detail_period = st.selectbox(
+            "Select Reporting Period (Full 18-Metric Matrix)",
+            options=INDUSTRY_REPORTING_PERIODS,
+            index=len(INDUSTRY_REPORTING_PERIODS) - 1,
+            key="s02_detail_period",
+        )
+    with f_ctrl2:
+        st.caption(
+            f"Showing all 18 indicators across 5 categories for **{PERIOD_DISPLAY_LABELS[detail_period]}**. "
+            "Green cell shading highlights the strongest peer value only where directionally unambiguous "
+            "(higher revenue/profit/margins/ROAE/ROAA/CR/ICR/EPS/BVPS; lower D/A and D/E). Balance sheet "
+            "totals and valuation multiples (P/E, P/B) are left unshaded because higher or lower values are "
+            "not automatically superior."
+        )
+
+    raw_rows = []
+    disp_rows = []
+    for item in INDUSTRY_METRIC_CATALOG:
+        m_label = item["label"]
+        grp = item["group"]
+        unit = item["unit"]
+        direction = item["direction"]
+
+        num_vals = {t: _get_val(df_ind, m_label, t, detail_period) for t in tickers}
+        valid_nums = {t: v for t, v in num_vals.items() if pd.notna(v)}
+
+        winner_ticker = ""
+        if valid_nums and direction in {"higher", "lower"}:
+            if direction == "higher":
+                best_val = max(valid_nums.values())
+            else:
+                best_val = min(valid_nums.values())
+            winners = [t for t, v in valid_nums.items() if np.isclose(v, best_val, rtol=1e-9, atol=1e-9)]
+            if len(winners) == 1:
+                winner_ticker = winners[0]
+
+        d_row: Dict[str, Any] = {
+            "Category": grp,
+            "Financial Indicator": m_label,
+            "Unit": unit,
+        }
+        r_row: Dict[str, Any] = {
+            "Category": grp,
+            "Financial Indicator": m_label,
+            "Unit": unit,
+            "_winner": winner_ticker,
+        }
+        for t in tickers:
+            d_row[t] = format_industry_metric_value(num_vals[t], unit)
+            r_row[t] = num_vals[t]
+
+        disp_rows.append(d_row)
+        raw_rows.append(r_row)
+
+    df_disp_18 = pd.DataFrame(disp_rows)
+    df_raw_18 = pd.DataFrame(raw_rows)
+
+    def _highlight_strongest(row: pd.Series) -> List[str]:
+        styles = [""] * len(row)
+        win = df_raw_18.loc[row.name, "_winner"]
+        if win and win in row.index:
+            col_idx = list(row.index).index(win)
+            styles[col_idx] = "background-color: rgba(22, 163, 74, 0.16); font-weight: 700;"
+        return styles
+
+    styled_18 = df_disp_18.style.apply(_highlight_strongest, axis=1)
+    st.dataframe(
+        styled_18,
+        use_container_width=True,
+        hide_index=True,
+        height=690,
+    )
+
+    st.divider()
+
+    # -------------------------------------------------------------------------
+    # Analytical Insights (Strictly Grounded in Excel Figures)
+    # -------------------------------------------------------------------------
+    st.subheader(f"Analytical Insights – {selected_industry}")
+    insights = _generate_industry_insights(
+        industry_name=selected_industry,
+        df_ind=df_ind,
+        tickers=tickers,
+        company_names=company_names,
+    )
+    for bullet in insights["bullets"]:
+        st.markdown(f"- {bullet}")
+
+    if insights["validation_flags"]:
+        with st.expander(
+            f"Data Validation & Extreme/Zero Figure Flags ({len(insights['validation_flags'])} noted in `{sheet_meta['sheet']}`)",
+            expanded=True,
+        ):
+            st.caption(
+                "Zero and extreme figures from the Excel source are preserved without alteration and flagged below for analytical validation:"
+            )
+            for flag in insights["validation_flags"]:
+                st.markdown(f"- {flag}")
+
+
+render = render_page
+
+
+def main() -> None:
+    render_page()
+
+
+if __name__ == "__main__":
+    main()
