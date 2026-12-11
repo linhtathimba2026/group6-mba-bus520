@@ -1170,7 +1170,7 @@ def _solve_long_only_min_var_numpy(
 
 
 def _compute_analytical_efficient_frontier(
-    mu_vec: np.ndarray, cov_mat_annual: np.ndarray, n_points: int = 120
+    mu_vec: np.ndarray, cov_mat_annual: np.ndarray, n_points: int = 140
 ) -> pd.DataFrame:
     """Compute exact long-only (w >= 0, sum(w) = 1) Markowitz Efficient Frontier."""
     w_gmvp = _solve_long_only_min_var_numpy(mu_vec, cov_mat_annual, target_r=None)
@@ -1328,12 +1328,15 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         else TARGET_ANNUAL_RETURN
     )
 
+    # Columns L..U (min_col=12, max_col=21):
+    # row[0]=Port ID, row[1..3]=Random numbers, row[4..6]=Normalized Weights (DHG,BMP,GMD),
+    # row[7]=Port. Std. Deviation, row[8]=Port. E(R), row[9]=PV at 11% (VND bn)
     sim_records: List[Dict[str, float]] = []
     for row in ws.iter_rows(
         min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True
     ):
         port_id = row[0]
-        w_dhg, w_bmp, w_gmd = row[1], row[2], row[3]
+        w_dhg, w_bmp, w_gmd = row[4], row[5], row[6]
         if w_dhg is None or w_bmp is None or w_gmd is None:
             continue
         try:
@@ -1341,21 +1344,21 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         except (TypeError, ValueError):
             continue
 
-        exp_ret = (
-            float(row[4])
-            if isinstance(row[4], (int, float))
-            else float(np.dot(w_arr, mu_vec))
-        )
         volatility = (
-            float(row[6])
-            if isinstance(row[6], (int, float))
+            float(row[7])
+            if isinstance(row[7], (int, float))
             else float(np.sqrt(max(float(w_arr.T @ cov_mat @ w_arr), 0.0)))
+        )
+        exp_ret = (
+            float(row[8])
+            if isinstance(row[8], (int, float))
+            else float(np.dot(w_arr, mu_vec))
         )
         variance = float(volatility ** 2)
         fv_bn = float(initial_capital_bn * ((1.0 + exp_ret) ** horizon_years))
         pv_bn = (
-            float(row[8])
-            if isinstance(row[8], (int, float))
+            float(row[9])
+            if isinstance(row[9], (int, float))
             else float(fv_bn / ((1.0 + discount_rate) ** horizon_years))
         )
 
@@ -1381,6 +1384,9 @@ def load_markowitz_frontier() -> Dict[str, Any]:
     df_sim = pd.DataFrame(sim_records)
     df_ef = _compute_analytical_efficient_frontier(mu_vec, cov_mat)
 
+    w_gmvp = _solve_long_only_min_var_numpy(mu_vec, cov_mat, target_r=None)
+    gmvp_weights = {t: float(w_gmvp[i]) for i, t in enumerate(TICKERS)}
+
     price_meta: Dict[str, Any] = {
         "source_file": path.name,
         "sheet_name": sheet_name,
@@ -1400,6 +1406,7 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         "asset_returns": {t: float(mu_vec[i]) for i, t in enumerate(TICKERS)},
         "df_sim": df_sim,
         "df_ef": df_ef,
+        "gmvp_weights": gmvp_weights,
         "df_prices": df_prices,
         "price_meta": price_meta,
         "orig_weights": dict(APPROVED_WEIGHTS),
