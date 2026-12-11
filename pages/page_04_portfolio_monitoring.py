@@ -66,6 +66,9 @@ RATIO_EXPLANATIONS: dict[str, str] = {
     "Treynor Ratio": "Measures excess return relative to market risk.",
 }
 
+PERIOD_LABEL_SHORT = "Short-Term Simulation (28 Daily Observations)"
+PERIOD_LABEL_HIST = "5-Year Historical Reference"
+
 
 # ==============================================================================
 # 2. DIRECT DATA_LOADER INTEGRATION (RESTORES ORIGINAL WORKING DATA FLOW)
@@ -85,7 +88,6 @@ def _invoke_loader_fn(fn: Any, available_args: dict[str, Any]) -> Any:
             else:
                 kwargs[param_name] = available_args[param_name]
         elif param.default is inspect.Parameter.empty:
-            # Fallback positional match if parameter name differs from standard aliases
             for fallback_val in available_args.values():
                 if fallback_val is not None:
                     if param.kind == inspect.Parameter.POSITIONAL_ONLY:
@@ -103,7 +105,9 @@ def _absorb_payload(payload: Any, target: dict[str, Any], prefix: str = "item") 
         return
     if isinstance(payload, dict):
         for k, v in payload.items():
-            if isinstance(v, dict) and k in {"mon_bundle", "monitoring", "ratios_bundle", "ratios", "section04"}:
+            if k in {"xl_cached"}:
+                continue
+            if isinstance(v, dict) and k in {"mon_bundle", "monitoring", "section04"}:
                 _absorb_payload(v, target, prefix=str(k))
             elif k not in target or target[k] is None:
                 target[k] = v
@@ -125,14 +129,12 @@ def load_section04_context() -> dict[str, Any]:
     """
     context: dict[str, Any] = {}
 
-    # 1. Load monitoring & scenarios bundle
     mon_raw = None
     if hasattr(data_loader, "load_monitoring_and_scenarios"):
         mon_raw = _invoke_loader_fn(data_loader.load_monitoring_and_scenarios, {})
         context["_mon_raw"] = mon_raw
         _absorb_payload(mon_raw, context, prefix="mon")
 
-    # 2. Load 4.4B ratios & evaluation periods bundle
     ratios_raw = None
     if hasattr(data_loader, "load_44b_ratios_and_periods"):
         ratios_raw = _invoke_loader_fn(
@@ -142,7 +144,6 @@ def load_section04_context() -> dict[str, Any]:
         context["_ratios_raw"] = ratios_raw
         _absorb_payload(ratios_raw, context, prefix="ratios")
 
-    # 3. Load combined Section 04 bundle
     sec04_raw = None
     if hasattr(data_loader, "load_section04_data"):
         sec04_raw = _invoke_loader_fn(
@@ -158,7 +159,6 @@ def load_section04_context() -> dict[str, Any]:
         context["_sec04_raw"] = sec04_raw
         _absorb_payload(sec04_raw, context, prefix="sec04")
 
-    # 4. Also inspect any pre-existing session_state dictionary as non-destructive supplement
     for ss_key in ("sec04_data", "section04_data", "mon_bundle", "ratios_bundle"):
         ss_val = st.session_state.get(ss_key)
         if isinstance(ss_val, dict):
@@ -302,7 +302,7 @@ def inject_section04_styles() -> None:
 
 def sanitize_ui_text(text: Any, fallback: str = "") -> str:
     """
-    Strip Excel workbook filenames (.xlsx/.xls) and internal worksheet labels
+    Strip Excel workbook filenames (.xlsx/.xls) and internal worksheet/variable names
     from any text displayed in the dashboard UI.
     """
     if text is None:
@@ -315,12 +315,12 @@ def sanitize_ui_text(text: Any, fallback: str = "") -> str:
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(
-        r"\b(?:4\.4\s*Benchmark|4\.4\s*Ratios|4\.4B|4\.2\s*-\s*4\.3|4\.2-4\.3|Sheet\s*\d+|Tab\s*\d+)\b",
+        r"\b(?:4\.4\s*Benchmark|4\.4\s*Ratios|4\.4B|4\.2\s*-\s*4\.3|4\.2-4\.3|Sheet\s*\d+|Tab\s*\d+|xl_cached|df_sim|df_pre)\b",
         "",
         cleaned,
         flags=re.IGNORECASE,
     )
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" |:-–—•")
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" |:-–—•_")
     return cleaned if cleaned else fallback
 
 
@@ -355,10 +355,10 @@ def _to_float(val: Any) -> float | None:
         f = float(val)
         return None if np.isnan(f) else f
     try:
-        s = str(val).strip().replace(",", "").replace("$", "")
+        s = str(val).strip().replace(",", "").replace("$", "").replace("VND", "").strip()
         is_pct = s.endswith("%")
         s = s.rstrip("%").strip()
-        if not s or s in {"-", "—", "N/A", "nan", "None"}:
+        if not s or s.lower() in {"-", "—", "n/a", "nan", "none", "null"}:
             return None
         num = float(s)
         return num / 100.0 if is_pct else num
@@ -388,7 +388,10 @@ def style_financial_dataframe(
 ):
     """Apply consistent conditional formatting across Section 04 tables."""
     clean_df = sanitize_dataframe_labels(df)
+    # Replace Python None / string 'None' with NaN so formatters render '—'
+    clean_df = clean_df.replace({None: np.nan, "None": np.nan, "nan": np.nan})
     styler = clean_df.style
+
     if signed_cols:
         valid_signed = [c for c in signed_cols if c in clean_df.columns]
         if valid_signed:
@@ -442,16 +445,36 @@ def render_kpi_card(
     )
 
 
+def _norm_token(s: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
 def _pick_key(mapping: dict[str, Any], candidates: list[str], default: Any = None) -> Any:
+    """Flexible key lookup supporting exact match, case-insensitive match, and normalized match."""
     if not isinstance(mapping, dict):
         return default
     lower_lookup = {str(k).strip().lower(): v for k, v in mapping.items()}
+    norm_lookup = {_norm_token(k): v for k, v in mapping.items()}
+
     for cand in candidates:
-        if cand in mapping:
+        if cand in mapping and mapping[cand] is not None:
             return mapping[cand]
         lc = cand.strip().lower()
-        if lc in lower_lookup:
+        if lc in lower_lookup and lower_lookup[lc] is not None:
             return lower_lookup[lc]
+        nc = _norm_token(cand)
+        if nc in norm_lookup and norm_lookup[nc] is not None:
+            return norm_lookup[nc]
+
+    # Substring fallback on normalized keys
+    for cand in candidates:
+        nc = _norm_token(cand)
+        if len(nc) < 4:
+            continue
+        for nk, val in norm_lookup.items():
+            if nc in nk and val is not None:
+                return val
+
     return default
 
 
@@ -459,23 +482,30 @@ def _pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     if df is None or df.empty:
         return None
     lower_cols = {str(c).strip().lower(): c for c in df.columns}
+    norm_cols = {_norm_token(c): c for c in df.columns}
+
     for cand in candidates:
         if cand in df.columns:
             return cand
         lc = cand.strip().lower()
         if lc in lower_cols:
             return lower_cols[lc]
-    # Substring fallback
+        nc = _norm_token(cand)
+        if nc in norm_cols:
+            return norm_cols[nc]
+
     for cand in candidates:
-        lc = cand.strip().lower()
-        for col_l, orig_col in lower_cols.items():
-            if lc in col_l:
+        nc = _norm_token(cand)
+        if len(nc) < 3:
+            continue
+        for ncol, orig_col in norm_cols.items():
+            if nc in ncol:
                 return orig_col
     return None
 
 
 def _all_dataframes(context: dict[str, Any]) -> list[tuple[str, pd.DataFrame]]:
-    """Collect every non-empty DataFrame anywhere in `context` (including nested dicts/tuples)."""
+    """Collect every non-empty DataFrame anywhere in `context` (excluding internal cached Excel objects)."""
     found: list[tuple[str, pd.DataFrame]] = []
     visited: set[int] = set()
 
@@ -490,6 +520,8 @@ def _all_dataframes(context: dict[str, Any]) -> list[tuple[str, pd.DataFrame]]:
                 found.append((path, obj))
         elif isinstance(obj, dict):
             for k, v in obj.items():
+                if str(k) in {"xl_cached", "df_sim", "df_pre"}:
+                    continue
                 _walk(v, f"{path}.{k}" if path else str(k))
         elif isinstance(obj, (tuple, list)):
             for idx, v in enumerate(obj):
@@ -504,40 +536,39 @@ def _find_df_by_keys_or_cols(
     key_candidates: list[str],
     col_hints: list[str],
     exclude_paths: set[str] | None = None,
+    min_score: int = 1,
 ) -> tuple[str, pd.DataFrame]:
-    """Locate a DataFrame first by explicit key name, then by column-name signature."""
+    """Locate a DataFrame first by explicit key name, then by column/content signature."""
     exclude_paths = exclude_paths or set()
 
     direct = _pick_key(context, key_candidates)
     if isinstance(direct, pd.DataFrame) and not direct.empty:
-        return "direct", direct
+        return f"direct:{key_candidates[0]}", direct
 
     all_dfs = _all_dataframes(context)
-    # 1. Match by path segment
     for path, df in all_dfs:
         if path in exclude_paths:
             continue
-        path_l = path.lower()
-        if any(kc.lower() in path_l for kc in key_candidates):
+        path_norm = _norm_token(path)
+        if any(_norm_token(kc) in path_norm for kc in key_candidates):
             return path, df
 
-    # 2. Match by column signature
     best_score = 0
     best_pair: tuple[str, pd.DataFrame] = ("", pd.DataFrame())
     for path, df in all_dfs:
         if path in exclude_paths:
             continue
-        cols_l = " ".join(str(c).lower() for c in df.columns)
-        score = sum(1 for hint in col_hints if hint.lower() in cols_l)
+        cols_norm = " ".join(_norm_token(c) for c in df.columns)
+        score = sum(1 for hint in col_hints if _norm_token(hint) in cols_norm)
         if score > best_score:
             best_score = score
             best_pair = (path, df)
 
-    return best_pair if best_score >= 2 else ("", pd.DataFrame())
+    return best_pair if best_score >= min_score else ("", pd.DataFrame())
 
 
 def _detect_signed_columns(df: pd.DataFrame, exclude: set[str] | None = None) -> list[str]:
-    """Identify return, P&L, alpha, spread, and difference columns for red/green/gray styling."""
+    """Identify return, P&L, alpha, spread, scenario, and difference columns for red/green/gray styling."""
     exclude = exclude or set()
     keywords = (
         "return",
@@ -558,36 +589,56 @@ def _detect_signed_columns(df: pd.DataFrame, exclude: set[str] | None = None) ->
         "information",
         "spread",
         "var",
+        "bear",
+        "base",
+        "bull",
     )
     signed = []
     for col in df.columns:
         if col in exclude:
             continue
         col_l = str(col).lower()
-        if any(kw in col_l for kw in keywords) and pd.api.types.is_numeric_dtype(df[col]):
-            signed.append(col)
+        if any(kw in col_l for kw in keywords):
+            s_num = pd.to_numeric(df[col], errors="coerce")
+            if s_num.notna().any():
+                signed.append(col)
     return signed
 
 
 def _infer_format_map(df: pd.DataFrame) -> dict[str, str]:
     fmt_map: dict[str, str] = {}
     for col in df.columns:
-        if not pd.api.types.is_numeric_dtype(df[col]):
+        s_num = pd.to_numeric(df[col], errors="coerce")
+        if not s_num.notna().any():
             continue
         col_l = str(col).lower()
         if any(
             k in col_l
-            for k in ("return", "weight", "alloc", "pct", "%", "alpha", "vol", "error", "rate", "drawdown", "var")
-        ):
-            fmt_map[col] = (
-                "{:+.2%}"
-                if any(s in col_l for s in ("return", "alpha", "excess", "diff", "gain", "active", "outperform"))
-                else "{:.2%}"
+            for k in (
+                "return",
+                "weight",
+                "alloc",
+                "pct",
+                "%",
+                "alpha",
+                "vol",
+                "error",
+                "rate",
+                "drawdown",
+                "var",
+                "bear",
+                "base",
+                "bull",
             )
+        ):
+            is_signed = any(
+                s in col_l for s in ("return", "alpha", "excess", "diff", "gain", "active", "outperform", "bear", "base", "bull")
+            )
+            fmt_map[col] = "{:+.2%}" if is_signed else "{:.2%}"
         elif any(k in col_l for k in ("ratio", "beta", "sharpe", "treynor", "information")):
             fmt_map[col] = "{:+.2f}" if "beta" not in col_l else "{:.2f}"
         elif any(k in col_l for k in ("pnl", "p&l", "profit", "loss", "gain", "diff")):
-            fmt_map[col] = "{:+,.2f}"
+            fmt_map[col] = "{:+,.0f}"
         else:
             fmt_map[col] = "{:,.2f}"
     return fmt_map
@@ -606,40 +657,42 @@ def render_section_a_overview(context: dict[str, Any], df_weekly: pd.DataFrame) 
     if not isinstance(kpis, dict):
         kpis = {}
 
-    initial_val = _pick_key(kpis, ["initial_value", "Initial Value", "starting_capital", "Cost Basis", "Initial Capital"])
+    merged_kpi_space: dict[str, Any] = {**context, **kpis}
+
+    initial_val = _pick_key(
+        merged_kpi_space,
+        ["initial_value", "Initial Value", "starting_capital", "Cost Basis", "Initial Capital", "capital"],
+    )
     current_val = _pick_key(
-        kpis,
-        ["adjusted_value", "Adjusted Portfolio Value", "current_value", "Current Value", "ending_value", "Portfolio Value"],
+        merged_kpi_space,
+        [
+            "adjusted_value",
+            "Adjusted Portfolio Value",
+            "current_value",
+            "Current Value",
+            "ending_value",
+            "Portfolio Value",
+            "final_value",
+        ],
     )
     total_pnl = _pick_key(
-        kpis,
-        ["total_pnl", "Net P/L", "Portfolio Profit/Loss", "Profit/Loss", "PnL", "Net PnL", "Total P/L"],
+        merged_kpi_space,
+        ["total_pnl", "Net P/L", "Portfolio Profit/Loss", "Profit/Loss", "PnL", "Net PnL", "Total P/L", "net_loss"],
     )
     cum_return = _pick_key(
-        kpis,
-        ["total_return", "Total Return", "cumulative_return", "Portfolio Cumulative Return", "Cumulative Return"],
+        merged_kpi_space,
+        ["total_return", "Total Return", "cumulative_return", "Portfolio Cumulative Return", "Cumulative Return", "port_return"],
     )
-    bench_return = _pick_key(kpis, ["benchmark_return", "Benchmark Return", "Benchmark Cumulative Return"])
+    bench_return = _pick_key(
+        merged_kpi_space,
+        ["benchmark_return", "Benchmark Return", "Benchmark Cumulative Return", "vnindex_return", "bench_return"],
+    )
     rel_perf = _pick_key(
-        kpis,
+        merged_kpi_space,
         ["excess_return", "Relative Performance", "Active Return", "Outperformance", "Alpha vs Benchmark"],
     )
 
-    # Also check top-level keys in context if KPIs were unpacked flat
-    if initial_val is None:
-        initial_val = _pick_key(context, ["initial_value", "Initial Value", "Initial Capital"])
-    if current_val is None:
-        current_val = _pick_key(context, ["adjusted_value", "current_value", "Current Value", "Portfolio Value"])
-    if total_pnl is None:
-        total_pnl = _pick_key(context, ["total_pnl", "Portfolio Profit/Loss", "Profit/Loss", "Total P/L"])
-    if cum_return is None:
-        cum_return = _pick_key(context, ["total_return", "cumulative_return", "Portfolio Cumulative Return", "Total Return"])
-    if bench_return is None:
-        bench_return = _pick_key(context, ["benchmark_return", "Benchmark Return", "Benchmark Cumulative Return"])
-    if rel_perf is None:
-        rel_perf = _pick_key(context, ["excess_return", "Relative Performance", "Active Return"])
-
-    # Derive headline figures from df_weekly series if not already explicit
+    # Derive missing headline KPIs strictly from existing df_weekly series
     if not df_weekly.empty:
         port_val_col = _pick_col(df_weekly, ["Adjusted Value", "Portfolio Value", "portfolio_value", "NAV", "Equity Value"])
         port_ret_col = _pick_col(
@@ -675,7 +728,11 @@ def render_section_a_overview(context: dict[str, Any], df_weekly: pd.DataFrame) 
             label="Current Portfolio Value",
             value=current_val,
             fmt="{:,.0f}",
-            subtitle=f"Initial Capital: {_to_float(initial_val):,.0f}" if _to_float(initial_val) is not None else "Active portfolio valuation",
+            subtitle=(
+                f"Initial Capital: {_to_float(initial_val):,.0f}"
+                if _to_float(initial_val) is not None
+                else "Active portfolio valuation"
+            ),
             conditional=False,
         )
     with c2:
@@ -699,7 +756,11 @@ def render_section_a_overview(context: dict[str, Any], df_weekly: pd.DataFrame) 
             label="Relative Performance vs. Benchmark",
             value=rel_perf,
             fmt="{:+.2%}",
-            subtitle=f"Benchmark Return: {_to_float(bench_return):+.2%}" if _to_float(bench_return) is not None else "Active return vs. VN-Index",
+            subtitle=(
+                f"Benchmark Return: {_to_float(bench_return):+.2%}"
+                if _to_float(bench_return) is not None
+                else "Active return vs. benchmark"
+            ),
             conditional=True,
         )
 
@@ -756,8 +817,9 @@ def render_section_b_holdings(context: dict[str, Any], used_paths: set[str]) -> 
     path, df_holdings = _find_df_by_keys_or_cols(
         context,
         key_candidates=["df_holdings", "df_stocks", "stock_performance", "holdings", "df_positions", "stock_returns"],
-        col_hints=["DHG", "Ticker", "Stock", "Initial Value", "Ending Value", "Dividend", "Total Return"],
+        col_hints=["Ticker", "Stock", "Initial Value", "Ending Value", "Dividend", "Total Return", "Price Return"],
         exclude_paths=used_paths,
+        min_score=1,
     )
     if df_holdings.empty:
         return
@@ -786,6 +848,7 @@ def render_section_c_benchmark(
         key_candidates=["df_benchmark", "benchmark_comparison", "df_bench", "relative_performance", "benchmark"],
         col_hints=["VNINDEX", "VN-Index", "Benchmark", "Excess Return", "Active Return", "Portfolio"],
         exclude_paths=used_paths,
+        min_score=1,
     )
     if not df_bench.empty and path:
         used_paths.add(path)
@@ -817,7 +880,9 @@ def _normalize_sl_status(raw_status: Any) -> str:
     return "Safe"
 
 
-def _derive_status_from_existing_thresholds(row: pd.Series, curr_col: str, sl_col: str, warn_col: str | None) -> str:
+def _derive_status_from_existing_thresholds(
+    row: pd.Series, curr_col: str, sl_col: str, warn_col: str | None
+) -> str:
     """Fallback only if no Status column exists: uses the existing Stop-Loss Price & warning threshold."""
     curr = _to_float(row.get(curr_col))
     sl = _to_float(row.get(sl_col))
@@ -843,9 +908,10 @@ def _style_sl_status_badge(val: str) -> str:
 def render_section_d_stop_loss(context: dict[str, Any], used_paths: set[str]) -> None:
     path_sl, df_sl = _find_df_by_keys_or_cols(
         context,
-        key_candidates=["df_stop_loss", "stop_loss", "df_sl", "df_risk_monitoring", "df_drift_sl"],
-        col_hints=["Stop-Loss", "Stop Loss", "Entry Price", "Current Price", "Buffer"],
+        key_candidates=["df_stop_loss", "df_stoploss", "stop_loss", "df_sl", "df_risk_monitoring", "df_drift_sl"],
+        col_hints=["Stop-Loss", "Stop Loss", "SL Price", "Entry Price", "Buffer"],
         exclude_paths=used_paths,
+        min_score=1,
     )
     if path_sl:
         used_paths.add(path_sl)
@@ -855,6 +921,7 @@ def render_section_d_stop_loss(context: dict[str, Any], used_paths: set[str]) ->
         key_candidates=["df_sl_calibration", "df_volatility_calibration", "df_risk_budget", "sl_calibration", "calibration"],
         col_hints=["VaR", "10-Day", "Volatility", "Floor", "Risk Budget"],
         exclude_paths=used_paths,
+        min_score=1,
     )
     if path_cal:
         used_paths.add(path_cal)
@@ -945,108 +1012,126 @@ def render_section_d_stop_loss(context: dict[str, Any], used_paths: set[str]) ->
 # ==============================================================================
 # 9. SECTION E – SIMPLIFIED RISK-ADJUSTED PERFORMANCE RATIOS
 # ==============================================================================
+def _friendly_period_name(raw_key: Any) -> str:
+    """Translate internal period identifiers (`sim`, `pre`, `28d`, `5y`) into clear investor labels."""
+    s = str(raw_key).strip().lower()
+    if any(k in s for k in ("sim", "28", "short", "monitor", "daily", "actual")):
+        return PERIOD_LABEL_SHORT
+    if any(k in s for k in ("pre", "5y", "5-y", "5_y", "five", "hist", "benchmark_5y", "prior")):
+        return PERIOD_LABEL_HIST
+    return sanitize_ui_text(raw_key, PERIOD_LABEL_SHORT)
+
+
 def _extract_period_metrics_map(context: dict[str, Any], used_paths: set[str]) -> dict[str, dict[str, Any]]:
     """
-    Normalize `load_44b_ratios_and_periods()` output into `{clean_period_label: {metric_name: value}}`
-    regardless of whether it is stored as a period-keyed dict, row-per-period DataFrame,
-    or row-per-metric / column-per-period DataFrame.
+    Parse `load_44b_ratios_and_periods()` output cleanly without exposing internal keys
+    like `df_sim`, `df_pre`, `metrics`, or `xl_cached`.
     """
     ratios_raw = context.get("_ratios_raw")
+    metrics_obj = None
+
+    if isinstance(ratios_raw, dict):
+        metrics_obj = ratios_raw.get("metrics")
+        if metrics_obj is None:
+            # Check if period dicts live directly inside ratios_raw (excluding df_sim, df_pre, xl_cached)
+            filtered = {
+                k: v
+                for k, v in ratios_raw.items()
+                if k not in {"df_sim", "df_pre", "xl_cached"} and not str(k).startswith("_")
+            }
+            if filtered:
+                metrics_obj = filtered
+    elif isinstance(ratios_raw, pd.DataFrame):
+        metrics_obj = ratios_raw
+
+    if metrics_obj is None:
+        metrics_obj = _pick_key(context, ["metrics", "risk_ratios", "df_risk_ratios", "ratios", "performance_ratios"])
+
     period_map: dict[str, dict[str, Any]] = {}
 
-    # 1. Inspect dict structures first (e.g., {"periods": {...}} or {"28 Days": {...}, "5 Years": {...}})
-    candidate_dicts: list[dict[str, Any]] = []
-    if isinstance(ratios_raw, dict):
-        candidate_dicts.append(ratios_raw)
-        for sub_k in ("data_by_period", "period_data", "ratios_by_period", "periods", "windows"):
-            if isinstance(ratios_raw.get(sub_k), dict):
-                candidate_dicts.append(ratios_raw[sub_k])
-    for key_name in ("risk_ratios", "ratios", "performance_ratios", "ratios_by_period", "section_e"):
-        val = context.get(key_name)
-        if isinstance(val, dict):
-            candidate_dicts.append(val)
-
-    for d in candidate_dicts:
-        nested_periods = {
-            sanitize_ui_text(k, str(k)): v
-            for k, v in d.items()
-            if isinstance(v, (dict, pd.DataFrame))
-            and not str(k).startswith("_")
-            and str(k).lower() not in {"kpis", "summary", "df_weekly"}
+    # Case 1: `metrics_obj` is a dict
+    if isinstance(metrics_obj, dict):
+        # 1A: Nested dict keyed by period (e.g., {"sim": {...}, "pre": {...}} or {"28D": {...}, "5Y": {...}})
+        nested_subdicts = {
+            k: v
+            for k, v in metrics_obj.items()
+            if isinstance(v, (dict, pd.DataFrame)) and k not in {"xl_cached", "df_sim", "df_pre"}
         }
-        if nested_periods:
-            for p_label, payload in nested_periods.items():
+        if nested_subdicts:
+            for raw_p, payload in nested_subdicts.items():
+                label = _friendly_period_name(raw_p)
                 if isinstance(payload, dict):
-                    period_map[p_label] = payload
+                    period_map[label] = payload
                 elif isinstance(payload, pd.DataFrame) and not payload.empty:
-                    period_map[p_label] = payload.iloc[0].to_dict()
+                    period_map[label] = payload.iloc[0].to_dict()
             if period_map:
                 return period_map
 
-    # 2. Inspect DataFrames containing Sharpe / Jensen / Treynor / Information Ratio
-    path_r, df_r = _find_df_by_keys_or_cols(
-        context,
-        key_candidates=["df_risk_ratios", "df_ratios", "risk_ratios", "ratios_df", "44b"],
-        col_hints=["Sharpe", "Jensen", "Information Ratio", "Treynor", "Beta", "Tracking Error"],
-        exclude_paths=used_paths,
-    )
-    if path_r:
-        used_paths.add(path_r)
+        # 1B: Flat dict containing period-suffixed or period-prefixed keys (e.g., `sharpe_sim` & `sharpe_pre`)
+        sim_bucket: dict[str, Any] = {}
+        pre_bucket: dict[str, Any] = {}
+        shared_bucket: dict[str, Any] = {}
 
-    # Also check values inside the first column (in case metrics are rows and periods are columns!)
-    if df_r.empty:
-        for path, df in _all_dataframes(context):
-            if path in used_paths:
-                continue
-            first_col_text = " ".join(str(x).lower() for x in df.iloc[:, 0].dropna().tolist())
-            if "sharpe" in first_col_text and ("treynor" in first_col_text or "jensen" in first_col_text):
-                df_r = df
-                used_paths.add(path)
-                break
+        for k, v in metrics_obj.items():
+            kl = str(k).lower()
+            if re.search(r"(?:^|_)(?:sim|28d|short|monitor)(?:$|_)", kl):
+                base_k = re.sub(r"(?:^|_)(?:sim|28d|short|monitor)(?:$|_)", "_", kl).strip("_")
+                sim_bucket[base_k] = v
+                sim_bucket[k] = v
+            elif re.search(r"(?:^|_)(?:pre|5y|hist|prior)(?:$|_)", kl):
+                base_k = re.sub(r"(?:^|_)(?:pre|5y|hist|prior)(?:$|_)", "_", kl).strip("_")
+                pre_bucket[base_k] = v
+                pre_bucket[k] = v
+            else:
+                shared_bucket[k] = v
 
-    if not df_r.empty:
-        # Orientation A: Metric names in rows (column 0), evaluation periods in columns (columns 1..N)
-        first_col_text = " ".join(str(x).lower() for x in df_r.iloc[:, 0].dropna().tolist())
+        if sim_bucket or pre_bucket:
+            if sim_bucket:
+                period_map[PERIOD_LABEL_SHORT] = {**shared_bucket, **sim_bucket}
+            if pre_bucket:
+                period_map[PERIOD_LABEL_HIST] = {**shared_bucket, **pre_bucket}
+            return period_map
+
+        # 1C: Single-period flat dict
+        if metrics_obj:
+            return {PERIOD_LABEL_SHORT: metrics_obj}
+
+    # Case 2: `metrics_obj` is a DataFrame
+    if isinstance(metrics_obj, pd.DataFrame) and not metrics_obj.empty:
+        # 2A: Metric names in column 0, evaluation periods in columns 1..N
+        first_col_text = " ".join(str(x).lower() for x in metrics_obj.iloc[:, 0].dropna().tolist())
         if "sharpe" in first_col_text and ("treynor" in first_col_text or "jensen" in first_col_text):
-            metric_col = df_r.columns[0]
+            metric_col = metrics_obj.columns[0]
             period_cols = [
                 c
-                for c in df_r.columns[1:]
+                for c in metrics_obj.columns[1:]
                 if not any(skip in str(c).lower() for skip in ("formula", "note", "desc", "interpretation", "unit"))
             ]
             for p_col in period_cols:
-                clean_label = sanitize_ui_text(p_col, str(p_col))
-                metrics_dict: dict[str, Any] = {}
-                for _, row in df_r.iterrows():
+                label = _friendly_period_name(p_col)
+                m_dict: dict[str, Any] = {}
+                for _, row in metrics_obj.iterrows():
                     m_name = str(row[metric_col]).strip()
                     if m_name and m_name.lower() != "nan":
-                        metrics_dict[m_name] = row[p_col]
-                if metrics_dict:
-                    period_map[clean_label] = metrics_dict
+                        m_dict[m_name] = row[p_col]
+                if m_dict:
+                    period_map[label] = m_dict
             if period_map:
                 return period_map
 
-        # Orientation B: Rows are evaluation periods, columns are metric names
-        period_col = _pick_col(df_r, ["Period", "Evaluation Period", "Window", "Horizon", "Timeframe"])
+        # 2B: Rows are evaluation periods, columns are metrics
+        period_col = _pick_col(metrics_obj, ["Period", "Evaluation Period", "Window", "Horizon", "Timeframe"])
         if period_col:
-            for _, row in df_r.iterrows():
+            for _, row in metrics_obj.iterrows():
                 raw_p = row[period_col]
                 if pd.notna(raw_p):
-                    clean_label = sanitize_ui_text(raw_p, str(raw_p))
-                    period_map[clean_label] = row.to_dict()
+                    period_map[_friendly_period_name(raw_p)] = row.to_dict()
             if period_map:
                 return period_map
 
-        # Single-row DataFrame fallback
-        period_map["Evaluation Period: 28 Daily Return Observations"] = df_r.iloc[0].to_dict()
-        return period_map
+        return {PERIOD_LABEL_SHORT: metrics_obj.iloc[0].to_dict()}
 
-    # 3. Flat dictionary fallback
-    flat_metrics: dict[str, Any] = {}
-    for d in candidate_dicts:
-        flat_metrics.update(d)
-    flat_metrics.update(context)
-    return {"Evaluation Period: 28 Daily Return Observations": flat_metrics}
+    return {PERIOD_LABEL_SHORT: context}
 
 
 def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) -> None:
@@ -1063,7 +1148,7 @@ def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) 
             "Select Evaluation Period",
             options=period_options,
             horizontal=True,
-            key="s04_eval_period_selector",
+            key="s04_eval_period_selector_clean",
         )
     else:
         selected_period = period_options[0]
@@ -1077,10 +1162,10 @@ def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) 
     )
 
     ratio_configs = [
-        ("Sharpe Ratio", ["Sharpe Ratio", "sharpe_ratio", "Sharpe"], "{:+.2f}"),
-        ("Jensen's Alpha", ["Jensen's Alpha", "Jensens Alpha", "jensen_alpha", "Alpha"], "{:+.2%}"),
-        ("Information Ratio", ["Information Ratio", "information_ratio", "IR"], "{:+.2f}"),
-        ("Treynor Ratio", ["Treynor Ratio", "treynor_ratio", "Treynor"], "{:+.2f}"),
+        ("Sharpe Ratio", ["Sharpe Ratio", "sharpe_ratio", "sharpe", "Sharpe"], "{:+.2f}"),
+        ("Jensen's Alpha", ["Jensen's Alpha", "Jensens Alpha", "jensen_alpha", "alpha", "Alpha"], "{:+.2%}"),
+        ("Information Ratio", ["Information Ratio", "information_ratio", "info_ratio", "ir", "IR"], "{:+.2f}"),
+        ("Treynor Ratio", ["Treynor Ratio", "treynor_ratio", "treynor", "Treynor"], "{:+.2f}"),
     ]
 
     cols = st.columns(4, gap="medium")
@@ -1098,16 +1183,47 @@ def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) 
             )
 
     # Compact secondary information row for supporting metrics
-    beta_val = _to_float(_pick_key(active_metrics, ["Portfolio Beta", "Beta", "portfolio_beta"]))
+    beta_val = _to_float(_pick_key(active_metrics, ["Portfolio Beta", "Beta", "portfolio_beta", "beta"]))
     port_vol = _to_float(
-        _pick_key(active_metrics, ["Annualized Portfolio Volatility", "Portfolio Volatility", "portfolio_volatility"])
+        _pick_key(
+            active_metrics,
+            [
+                "Annualized Portfolio Volatility",
+                "Portfolio Volatility",
+                "portfolio_volatility",
+                "port_vol",
+                "ann_port_vol",
+                "sigma_p",
+            ],
+        )
     )
     bench_vol = _to_float(
-        _pick_key(active_metrics, ["Benchmark Volatility", "Annualized Benchmark Volatility", "benchmark_volatility"])
+        _pick_key(
+            active_metrics,
+            [
+                "Benchmark Volatility",
+                "Annualized Benchmark Volatility",
+                "benchmark_volatility",
+                "bench_vol",
+                "ann_bench_vol",
+                "sigma_b",
+                "sigma_m",
+            ],
+        )
     )
-    te_val = _to_float(_pick_key(active_metrics, ["Tracking Error", "Annualized Tracking Error", "tracking_error"]))
-    rf_val = _to_float(_pick_key(active_metrics, ["Risk-Free Rate", "Rf", "risk_free_rate"]))
-    obs_val = _to_float(_pick_key(active_metrics, ["Observation Count", "Observations", "N", "obs_count"]))
+    te_val = _to_float(
+        _pick_key(
+            active_metrics,
+            ["Tracking Error", "Annualized Tracking Error", "tracking_error", "te", "ann_te"],
+        )
+    )
+    rf_val = _to_float(_pick_key(active_metrics, ["Risk-Free Rate", "Rf", "risk_free_rate", "rf"]))
+    obs_val = _to_float(
+        _pick_key(
+            active_metrics,
+            ["Observation Count", "Observations", "N", "obs_count", "n_obs", "count", "days"],
+        )
+    )
 
     def _fmt_or_dash(v: float | None, f: str) -> str:
         return "—" if v is None else f.format(v)
@@ -1134,8 +1250,9 @@ def render_section_f_scenarios(context: dict[str, Any], used_paths: set[str]) ->
     path_s, df_scen = _find_df_by_keys_or_cols(
         context,
         key_candidates=["df_scenarios", "scenario_analysis", "df_scenario", "scenarios", "projection_scenarios"],
-        col_hints=["Scenario", "Bull", "Base", "Bear", "2031", "Projected", "Terminal Value"],
+        col_hints=["Bear Case", "Base Case", "Bull Case", "Scenario", "2031", "Projected"],
         exclude_paths=used_paths,
+        min_score=1,
     )
     if df_scen.empty:
         return
@@ -1178,7 +1295,7 @@ def render_page() -> None:
     try:
         context = load_section04_context()
     except Exception as exc:
-        st.error(f"Error loading Section 04 data from `data_loader.py`: {exc}")
+        st.error(f"Error loading Section 04 data: {exc}")
         st.exception(exc)
         st.stop()
 
@@ -1187,6 +1304,7 @@ def render_page() -> None:
         context,
         key_candidates=["df_weekly", "weekly_df", "df_mon_weekly", "weekly_performance"],
         col_hints=["Date", "Week", "Portfolio", "Benchmark", "Cumulative"],
+        min_score=1,
     )
     if weekly_path:
         used_paths.add(weekly_path)
@@ -1194,7 +1312,7 @@ def render_page() -> None:
     if not context or (df_weekly.empty and not _all_dataframes(context)):
         st.error(
             "No Section 04 datasets were returned by `data_loader.py`. "
-            "Please verify the workbook paths in `data_loader.py`."
+            "Please verify the data source paths in `data_loader.py`."
         )
         st.stop()
 
