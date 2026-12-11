@@ -61,6 +61,11 @@ RATIO_EXPLANATIONS: dict[str, str] = {
 # 2. DATA LOADER HOOK (PRESERVE EXISTING WORKBOOK & SHEET LOGIC HERE)
 # ==============================================================================
 def get_monitoring_bundle() -> dict[str, Any] | None:
+    # Paste your original workbook-loading & calculation code here
+    # (reading your Excel files and sheets exactly as before)
+    ...
+    return mon_bundle
+def get_monitoring_bundle() -> dict[str, Any] | None:
     """
     Returns the precomputed `mon_bundle` dictionary without altering any
     workbook paths, worksheet names, or financial calculations.
