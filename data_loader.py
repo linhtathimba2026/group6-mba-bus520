@@ -210,4 +210,213 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     df_stop["Portfolio_PnL_VND"] = df_stop["Portfolio_Value_VND"] - float(INITIAL_CAPITAL_VND)
     df_stop["Portfolio_Cum_Return"] = df_stop["Portfolio_PnL_VND"] / float(INITIAL_CAPITAL_VND)
 
-    df_scen = pd
+    df_scen = pd.read_excel(path, sheet_name="Scenerio Analysis", usecols="A:F", nrows=5)
+    df_scen = df_scen.dropna(subset=["Stock / Benchmark"]).copy()
+
+    cagr_map = {}
+    for _, row in df_scen.iterrows():
+        name = str(row["Stock / Benchmark"]).strip()
+        if name in TICKERS or name == "VN-INDEX":
+            cagr_map[name] = {
+                "Bear Case": float(row["Bear Case"]),
+                "Base Case": float(row["Base Case"]),
+                "Bull Case": float(row["Bull Case"]),
+            }
+
+    portfolio_cagrs = {
+        scen: sum(APPROVED_WEIGHTS[t] * cagr_map[t][scen] for t in TICKERS)
+        for scen in ["Bear Case", "Base Case", "Bull Case"]
+    }
+
+    return {
+        "source_file": path.name,
+        "df_stop": df_stop,
+        "df_exec": df_exec,
+        "shares": shares,
+        "residual_cash": residual_cash,
+        "df_bench": df_bench,
+        "df_scen": df_scen,
+        "cagr_map": cagr_map,
+        "portfolio_cagrs": portfolio_cagrs,
+    }
+
+
+@st.cache_data(show_spinner=False)
+def load_markowitz_frontier() -> Dict[str, Any]:
+    """Load Monte Carlo efficient frontier portfolios and covariance inputs."""
+    path = _resolve_workbook(["DHG_BMP_GMD_Markowitz_PV (1).xlsx"])
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    ws = wb["Efficient Frontier"]
+
+    mu_vec = np.array(
+        [ws["M3"].value, ws["N3"].value, ws["O3"].value], dtype=float
+    )
+    cov_mat = np.array(
+        [
+            [ws["M7"].value, ws["N7"].value, ws["O7"].value],
+            [ws["M8"].value, ws["N8"].value, ws["O8"].value],
+            [ws["M9"].value, ws["N9"].value, ws["O9"].value],
+        ],
+        dtype=float,
+    )
+
+    sim_records = []
+    for row in ws.iter_rows(min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True):
+        port_id, _, _, _, w_dhg, w_bmp, w_gmd, port_std, port_er, pv_11 = row
+        if port_id is not None and w_dhg is not None and port_std is not None:
+            sim_records.append(
+                {
+                    "Portfolio_ID": int(port_id),
+                    "Weight_DHG": float(w_dhg),
+                    "Weight_BMP": float(w_bmp),
+                    "Weight_GMD": float(w_gmd),
+                    "Volatility": float(port_std),
+                    "Expected_Return": float(port_er),
+                    "PV_at_11pct_Bn": float(pv_11),
+                }
+            )
+    wb.close()
+
+    df_sim = pd.DataFrame(sim_records)
+    df_sim["Sharpe_Proxy"] = (
+        df_sim["Expected_Return"] - RISK_FREE_RATE_ANNUAL
+    ) / df_sim["Volatility"]
+
+    min_var_row = df_sim.loc[df_sim["Volatility"].idxmin()].to_dict()
+    max_sharpe_row = df_sim.loc[df_sim["Sharpe_Proxy"].idxmax()].to_dict()
+
+    w_approved = np.array([APPROVED_WEIGHTS[t] for t in TICKERS], dtype=float)
+    approved_er = float(w_approved @ mu_vec)
+    approved_vol = float(np.sqrt(w_approved @ cov_mat @ w_approved * TRADING_DAYS_PER_YEAR))
+    approved_pv_bn = (
+        (INITIAL_CAPITAL_VND / 1e9)
+        * ((1.0 + approved_er) / (1.0 + TARGET_ANNUAL_RETURN)) ** HORIZON_YEARS
+    )
+    approved_sharpe = (approved_er - RISK_FREE_RATE_ANNUAL) / approved_vol
+
+    return {
+        "source_file": path.name,
+        "asset_expected_returns": dict(zip(TICKERS, mu_vec.tolist())),
+        "cov_matrix_daily": cov_mat,
+        "df_sim": df_sim,
+        "min_var_ref": min_var_row,
+        "max_sharpe_ref": max_sharpe_row,
+        "approved_metrics": {
+            "Expected_Return": approved_er,
+            "Volatility": approved_vol,
+            "PV_at_11pct_Bn": approved_pv_bn,
+            "Sharpe_Proxy": approved_sharpe,
+        },
+    }
+
+
+def _to_numeric_or_nan(val: Any) -> float:
+    """Convert raw Excel cell to float or np.nan without estimating missing data."""
+    if pd.isna(val) or str(val).strip() in {"", "–", "-", "n/a", "N/A", "Missing data"}:
+        return np.nan
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return np.nan
+
+
+def _format_fundamental_cell(num_val: float, metric_name: str) -> str:
+    """Format numeric metric values cleanly; missing values always render as N/A."""
+    if pd.isna(num_val):
+        return "N/A"
+    pct_metrics = {
+        "Gross margin",
+        "Net margin",
+        "ROE",
+        "ROA",
+        "Revenue CAGR 2021–2025",
+        "Net income CAGR 2021–2025",
+    }
+    if metric_name in pct_metrics:
+        return f"{num_val * 100:.1f}%"
+    if metric_name == "Free cash flow (FCF), VND bn":
+        return f"{num_val:,.2f}"
+    return f"{num_val:,.2f}x"
+
+
+@st.cache_data(show_spinner=False)
+def load_fundamental_comparison() -> Dict[str, Any]:
+    """Load all four worksheets from BMP_DNP_TDH_Comparison.xlsx strictly read-only."""
+    path = _resolve_workbook(["BMP_DNP_TDH_Comparison.xlsx"])
+
+    df_raw = pd.read_excel(path, sheet_name="Main Comparison", header=None)
+    df_main = df_raw.iloc[5:17, :12].copy()
+    df_main.columns = [
+        "Group",
+        "Metric",
+        "Formula",
+        "Better_When",
+        "BMP_FY2025_raw",
+        "DNP_FY2025_raw",
+        "TDH_FY2025_raw",
+        "BMP_9M2026_raw",
+        "DNP_9M2026_raw",
+        "TDH_9M2026_raw",
+        "FY2025_Leader_raw",
+        "9M2026_Leader_raw",
+    ]
+    df_main = df_main.dropna(subset=["Metric"]).reset_index(drop=True)
+
+    raw_cols = [
+        "BMP_FY2025_raw",
+        "DNP_FY2025_raw",
+        "TDH_FY2025_raw",
+        "BMP_9M2026_raw",
+        "DNP_9M2026_raw",
+        "TDH_9M2026_raw",
+    ]
+    for col in raw_cols:
+        num_col = col.replace("_raw", "_num")
+        disp_col = col.replace("_raw", "")
+        df_main[num_col] = df_main[col].map(_to_numeric_or_nan)
+        df_main[disp_col] = [
+            _format_fundamental_cell(v, m)
+            for v, m in zip(df_main[num_col], df_main["Metric"])
+        ]
+
+    def _fmt_leader(val: Any) -> str:
+        if pd.isna(val) or str(val).strip() in {"", "–", "-", "Missing data", "n/a", "N/A"}:
+            return "N/A"
+        return str(val).strip()
+
+    df_main["FY2025_Leader"] = df_main["FY2025_Leader_raw"].map(_fmt_leader)
+    df_main["9M2026_Leader"] = df_main["9M2026_Leader_raw"].map(_fmt_leader)
+
+    df_inp_raw = pd.read_excel(path, sheet_name="Inputs", header=None)
+
+    def _parse_company_inputs(start_row: int, ticker: str) -> pd.DataFrame:
+        blk = df_inp_raw.iloc[start_row : start_row + 17, :7].copy()
+        blk.columns = ["Item", "2021", "2022", "2023", "2024", "2025", "9M 2026"]
+        blk = blk.dropna(subset=["Item"]).reset_index(drop=True)
+        blk["Ticker"] = ticker
+        for yr in ["2021", "2022", "2023", "2024", "2025", "9M 2026"]:
+            blk[yr] = pd.to_numeric(blk[yr], errors="coerce")
+        return blk
+
+    df_inputs = pd.concat(
+        [
+            _parse_company_inputs(5, "BMP"),
+            _parse_company_inputs(26, "DNP"),
+            _parse_company_inputs(47, "TDH"),
+        ],
+        ignore_index=True,
+    )
+
+    df_trends = pd.read_excel(path, sheet_name="Trends 2021-9M2026", header=3)
+    df_trends = df_trends.dropna(subset=["Metric", "Ticker"]).reset_index(drop=True)
+
+    df_notes = pd.read_excel(path, sheet_name="Notes & Caveats", header=None)
+    notes_list = [str(x).strip() for x in df_notes[0].dropna().tolist()]
+
+    return {
+        "source_file": path.name,
+        "df_main": df_main,
+        "df_inputs": df_inputs,
+        "df_trends": df_trends,
+        "notes": notes_list,
+    }
