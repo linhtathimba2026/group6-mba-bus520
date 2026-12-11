@@ -32,7 +32,7 @@ def init_session_state(min_date, max_date) -> None:
 
 
 def render_sidebar(min_date, max_date) -> str:
-    """Render the Terracotta sidebar with title, navigation, capital summary & date filter."""
+    """Render the Terracotta sidebar with conditional portfolio panels."""
     with st.sidebar:
         st.markdown(f"## {PROJECT_NAME}")
         st.caption("Moderate-Risk Vietnam Equity Strategy")
@@ -46,33 +46,33 @@ def render_sidebar(min_date, max_date) -> str:
             label_visibility="collapsed",
         )
 
-        st.markdown("---")
-        st.markdown("**APPROVED INVESTMENT CAPITAL**")
-        alloc_lines = "<br>".join(
-            [
-                f"• <b>{t}</b>: {format_pct(APPROVED_WEIGHTS[t])} ({format_vnd_bn(APPROVED_ALLOCATION_VND[t])})"
-                for t in TICKERS
-            ]
-        )
-        st.markdown(
-            f"""
-            <div class="sidebar-cap-box">
-                <div style="font-size:0.76rem; opacity:0.88; text-transform:uppercase; letter-spacing:0.04em;">
-                    Total Mandate Capital
+        # Show APPROVED INVESTMENT CAPITAL & stock breakdown only on Sections 02, 03, and 04
+        if selected_nav != NAV_ITEMS[0]:
+            st.markdown("---")
+            st.markdown("**APPROVED INVESTMENT CAPITAL**")
+            alloc_lines = "<br>".join(
+                [
+                    f"• <b>{t}</b>: {format_pct(APPROVED_WEIGHTS[t])} ({format_vnd_bn(APPROVED_ALLOCATION_VND[t])})"
+                    for t in TICKERS
+                ]
+            )
+            st.markdown(
+                f"""
+                <div class="sidebar-cap-box">
+                    <div style="font-size:0.76rem; opacity:0.88; text-transform:uppercase; letter-spacing:0.04em;">
+                        Total Mandate Capital
+                    </div>
+                    <div style="font-size:1.12rem; font-weight:700; margin:0.15rem 0 0.45rem 0;">
+                        {format_vnd(INITIAL_CAPITAL_VND)}
+                    </div>
+                    <div style="line-height:1.55;">
+                        {alloc_lines}
+                    </div>
                 </div>
-                <div style="font-size:1.12rem; font-weight:700; margin:0.15rem 0 0.45rem 0;">
-                    {format_vnd(INITIAL_CAPITAL_VND)}
-                </div>
-                <div style="line-height:1.55;">
-                    {alloc_lines}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+                """,
+                unsafe_allow_html=True,
+            )
 
-        # Display contextual Date Range Filter on historical/analytical views
-        if selected_nav in {NAV_ITEMS[1], NAV_ITEMS[2], NAV_ITEMS[3]}:
             st.markdown("---")
             st.markdown("**HISTORICAL DATE RANGE**")
             picked_dates = st.date_input(
@@ -110,8 +110,11 @@ def main() -> None:
     init_session_state(min_date, max_date)
     active_page = render_sidebar(min_date, max_date)
 
-    # Top-level Dashboard Title, Subtitle, and 5 Mandate KPI Cards
-    render_top_header_and_kpis()
+    # Render top header & KPI row:
+    # - Section 01 (Client Profile): 4 balanced mandate KPI cards (no Investment Universe)
+    # - Sections 02, 03, 04: 5 KPI cards including Investment Universe (DHG, BMP, GMD)
+    is_client_profile = active_page == NAV_ITEMS[0]
+    render_top_header_and_kpis(include_universe=not is_client_profile)
 
     # Route to modular page view
     if active_page == NAV_ITEMS[0]:
