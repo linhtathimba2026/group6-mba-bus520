@@ -61,10 +61,12 @@ BG_ZERO = "#F1F5F9"
 
 ZERO_TOL = 1e-12
 
-# Approved Portfolio Mandate (Read-Only Reference Constants)
+# Approved Portfolio Mandate & Monitoring Window Constants
 APPROVED_STOCKS: list[str] = ["DHG", "BMP", "GMD"]
 APPROVED_WEIGHTS: dict[str, float] = {"DHG": 0.587, "BMP": 0.232, "GMD": 0.181}
 INITIAL_CAPITAL_VND: float = 5_000_000_000.0
+MONITOR_START_TS = pd.Timestamp("2026-10-26")
+MONITOR_END_TS = pd.Timestamp("2026-12-04")
 
 RATIO_METADATA: dict[str, dict[str, str]] = {
     "Sharpe Ratio": {
@@ -101,51 +103,74 @@ RATIO_METADATA: dict[str, dict[str, str]] = {
 # ==============================================================================
 # 2. DATA_LOADER BRIDGE (PRESERVES ORIGINAL DATA FLOW & CALCULATIONS)
 # ==============================================================================
-def _invoke_loader_fn(fn: Any, available_args: dict[str, Any]) -> Any:
+def _invoke_loader_fn(fn: Any, named_args: dict[str, Any], ordered_fallbacks: list[Any] | None = None) -> Any:
     """Invoke an existing `data_loader` function matching its exact parameter signature."""
     sig = inspect.signature(fn)
     kwargs: dict[str, Any] = {}
     pos_args: list[Any] = []
+    used_fallback_ids: set[int] = set()
+    fallbacks = [v for v in (ordered_fallbacks or []) if v is not None]
 
     for param_name, param in sig.parameters.items():
         if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
             continue
-        if param_name in available_args and available_args[param_name] is not None:
-            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
-                pos_args.append(available_args[param_name])
-            else:
-                kwargs[param_name] = available_args[param_name]
-        elif param.default is inspect.Parameter.empty:
-            for fallback_val in available_args.values():
-                if fallback_val is not None:
-                    if param.kind == inspect.Parameter.POSITIONAL_ONLY:
-                        pos_args.append(fallback_val)
-                    else:
-                        kwargs[param_name] = fallback_val
+
+        matched_val = inspect.Parameter.empty
+        if param_name in named_args and named_args[param_name] is not None:
+            matched_val = named_args[param_name]
+        else:
+            p_low = param_name.lower()
+            for k, v in named_args.items():
+                if v is not None and (k.lower() in p_low or p_low in k.lower()):
+                    matched_val = v
                     break
+
+        if matched_val is inspect.Parameter.empty and param.default is inspect.Parameter.empty:
+            for fb in fallbacks:
+                if id(fb) not in used_fallback_ids:
+                    matched_val = fb
+                    used_fallback_ids.add(id(fb))
+                    break
+
+        if matched_val is not inspect.Parameter.empty:
+            if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                pos_args.append(matched_val)
+            else:
+                kwargs[param_name] = matched_val
 
     return fn(*pos_args, **kwargs)
 
 
-def _absorb_payload(payload: Any, target: dict[str, Any], prefix: str = "item") -> None:
-    """Safely unpack dicts, tuples, lists, or DataFrames returned by `data_loader`."""
-    if payload is None:
+def _absorb_payload(payload: Any, target: dict[str, Any], prefix: str = "item", depth: int = 0) -> None:
+    """Safely unpack dicts, tuples, lists, or DataFrames returned by `data_loader` without dropping richer data."""
+    if payload is None or depth > 4:
         return
     if isinstance(payload, dict):
         for k, v in payload.items():
-            if k in {"xl_cached"}:
+            if k in {"xl_cached"} or v is None:
                 continue
-            if isinstance(v, dict) and k in {"mon_bundle", "monitoring", "section04"}:
-                _absorb_payload(v, target, prefix=str(k))
+            if isinstance(v, dict):
+                if k not in target or not isinstance(target[k], dict):
+                    target[k] = dict(v)
+                else:
+                    for sub_k, sub_v in v.items():
+                        if sub_v is not None and (
+                            sub_k not in target[k]
+                            or target[k][sub_k] is None
+                            or (isinstance(target[k][sub_k], pd.DataFrame) and target[k][sub_k].empty)
+                        ):
+                            target[k][sub_k] = sub_v
+                _absorb_payload(v, target, prefix=str(k), depth=depth + 1)
             elif k not in target or target[k] is None:
                 target[k] = v
             elif isinstance(target[k], pd.DataFrame) and target[k].empty and isinstance(v, pd.DataFrame) and not v.empty:
                 target[k] = v
     elif isinstance(payload, (tuple, list)):
         for idx, item in enumerate(payload):
-            _absorb_payload(item, target, prefix=f"{prefix}_{idx}")
+            _absorb_payload(item, target, prefix=f"{prefix}_{idx}", depth=depth + 1)
     elif isinstance(payload, pd.DataFrame):
-        target[f"{prefix}_df"] = payload
+        if not payload.empty:
+            target[f"{prefix}_df"] = payload
 
 
 def load_section04_context() -> dict[str, Any]:
@@ -156,6 +181,11 @@ def load_section04_context() -> dict[str, Any]:
       - load_section04_data()
     """
     context: dict[str, Any] = {}
+
+    for ss_key in ("sec04_data", "section04_data", "mon_bundle", "ratios_bundle"):
+        ss_val = st.session_state.get(ss_key)
+        if isinstance(ss_val, dict):
+            _absorb_payload(ss_val, context, prefix=ss_key)
 
     mon_raw = None
     if hasattr(data_loader, "load_monitoring_and_scenarios"):
@@ -168,6 +198,7 @@ def load_section04_context() -> dict[str, Any]:
         ratios_raw = _invoke_loader_fn(
             data_loader.load_44b_ratios_and_periods,
             {"mon_bundle": mon_raw, "monitoring": mon_raw},
+            ordered_fallbacks=[mon_raw],
         )
         context["_ratios_raw"] = ratios_raw
         _absorb_payload(ratios_raw, context, prefix="ratios")
@@ -183,14 +214,10 @@ def load_section04_context() -> dict[str, Any]:
                 "ratios": ratios_raw,
                 "ratios_periods": ratios_raw,
             },
+            ordered_fallbacks=[mon_raw, ratios_raw],
         )
         context["_sec04_raw"] = sec04_raw
         _absorb_payload(sec04_raw, context, prefix="sec04")
-
-    for ss_key in ("sec04_data", "section04_data", "mon_bundle", "ratios_bundle"):
-        ss_val = st.session_state.get(ss_key)
-        if isinstance(ss_val, dict):
-            _absorb_payload(ss_val, context, prefix=ss_key)
 
     return context
 
@@ -569,14 +596,14 @@ def _nested_toggle(label: str, key: str) -> bool:
 
 
 # ==============================================================================
-# 4. CONDITIONAL FORMATTING & DATA EXTRACTION HELPERS
+# 4. CONDITIONAL FORMATTING, DATE PARSING & DATA EXTRACTION HELPERS
 # ==============================================================================
 def _to_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float, np.number)):
         f = float(val)
-        return None if np.isnan(f) else f
+        return None if (np.isnan(f) or np.isinf(f)) else f
     try:
         s = str(val).strip().replace(",", "").replace("$", "").replace("VND", "").strip()
         is_pct = s.endswith("%")
@@ -584,9 +611,52 @@ def _to_float(val: Any) -> float | None:
         if not s or s.lower() in {"-", "—", "n/a", "nan", "none", "null"}:
             return None
         num = float(s)
+        if np.isnan(num) or np.isinf(num):
+            return None
         return num / 100.0 if is_pct else num
     except ValueError:
         return None
+
+
+def _to_pct_decimal(val: Any, pct_point_threshold: float = 1.5) -> float | None:
+    """
+    Convert a percentage-like value into decimal form (e.g., 58.7% -> 0.587).
+    If a numeric value exceeds `pct_point_threshold` in magnitude (e.g. 58.7 instead of 0.587),
+    normalize by dividing by 100.
+    """
+    num = _to_float(val)
+    if num is None:
+        return None
+    if abs(num) > pct_point_threshold:
+        return num / 100.0
+    return num
+
+
+def _parse_dates_chronological(series: pd.Series) -> pd.Series:
+    """Reliably parse ISO (YYYY-MM-DD), DD/MM/YYYY, and datetime64 series into pd.Timestamp."""
+    if pd.api.types.is_datetime64_any_dtype(series):
+        return pd.to_datetime(series, errors="coerce")
+
+    s_str = series.astype(str).str.strip().str.replace(" 00:00:00", "", regex=False)
+    iso_mask = s_str.str.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}$")
+    out = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+
+    if iso_mask.any():
+        out.loc[iso_mask] = pd.to_datetime(s_str.loc[iso_mask], errors="coerce", format="mixed")
+    if (~iso_mask).any():
+        try:
+            out.loc[~iso_mask] = pd.to_datetime(s_str.loc[~iso_mask], errors="coerce", dayfirst=True, format="mixed")
+        except TypeError:
+            out.loc[~iso_mask] = pd.to_datetime(s_str.loc[~iso_mask], errors="coerce", dayfirst=True)
+    return out
+
+
+def _format_date_display(series: pd.Series) -> pd.Series:
+    """Format timestamps cleanly as DD/MM/YYYY without 00:00:00 clutter."""
+    parsed = _parse_dates_chronological(series)
+    if parsed.notna().sum() >= max(1, int(len(series) * 0.5)):
+        return parsed.dt.strftime("%d/%m/%Y").fillna(series.astype(str))
+    return series.astype(str).str.replace(" 00:00:00", "", regex=False).str.strip()
 
 
 def get_sign_color(val: Any) -> str:
@@ -755,7 +825,7 @@ def _pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     return None
 
 
-def _all_dataframes(context: dict[str, Any], include_sim: bool = False) -> list[tuple[str, pd.DataFrame]]:
+def _all_dataframes(context: dict[str, Any], include_sim: bool = True) -> list[tuple[str, pd.DataFrame]]:
     found: list[tuple[str, pd.DataFrame]] = []
     visited: set[int] = set()
     skip_keys = {"xl_cached", "df_pre"} if include_sim else {"xl_cached", "df_pre", "df_sim"}
@@ -782,40 +852,36 @@ def _all_dataframes(context: dict[str, Any], include_sim: bool = False) -> list[
     return found
 
 
-def _find_df_by_keys_or_cols(
+def _find_best_dataframe(
     context: dict[str, Any],
     key_candidates: list[str],
     col_hints: list[str],
-    exclude_paths: set[str] | None = None,
-    min_score: int = 1,
-    include_sim: bool = False,
+    min_col_score: int = 1,
+    include_sim: bool = True,
 ) -> tuple[str, pd.DataFrame]:
-    exclude_paths = exclude_paths or set()
-
+    """
+    Find the best matching DataFrame by key name or column hints without locking out
+    shared DataFrames that serve multiple tables.
+    """
     direct = _pick_key(context, key_candidates)
     if isinstance(direct, pd.DataFrame) and not direct.empty:
         return f"direct:{key_candidates[0]}", direct
 
     all_dfs = _all_dataframes(context, include_sim=include_sim)
-    for path, df in all_dfs:
-        if path in exclude_paths:
-            continue
-        path_norm = _norm_token(path)
-        if any(_norm_token(kc) in path_norm for kc in key_candidates):
-            return path, df
-
-    best_score = 0
+    best_score = -1
     best_pair: tuple[str, pd.DataFrame] = ("", pd.DataFrame())
+
     for path, df in all_dfs:
-        if path in exclude_paths:
-            continue
+        path_norm = _norm_token(path)
         cols_norm = " ".join(_norm_token(c) for c in df.columns)
-        score = sum(1 for hint in col_hints if _norm_token(hint) in cols_norm)
-        if score > best_score:
-            best_score = score
+        key_bonus = 4 if any(_norm_token(kc) in path_norm for kc in key_candidates) else 0
+        col_score = sum(1 for hint in col_hints if _norm_token(hint) in cols_norm)
+        total_score = key_bonus + col_score
+        if (key_bonus > 0 or col_score >= min_col_score) and total_score > best_score:
+            best_score = total_score
             best_pair = (path, df)
 
-    return best_pair if best_score >= min_score else ("", pd.DataFrame())
+    return best_pair
 
 
 def _detect_signed_columns(df: pd.DataFrame, exclude: set[str] | None = None) -> list[str]:
@@ -835,6 +901,7 @@ def _detect_signed_columns(df: pd.DataFrame, exclude: set[str] | None = None) ->
         "relative",
         "change",
         "spread",
+        "buffer",
         "r_",
     )
     signed = []
@@ -852,13 +919,16 @@ def _detect_signed_columns(df: pd.DataFrame, exclude: set[str] | None = None) ->
 def _infer_format_map(df: pd.DataFrame) -> dict[str, str]:
     fmt_map: dict[str, str] = {}
     for col in df.columns:
-        s_num = pd.to_numeric(df[col], errors="coerce")
-        if not s_num.notna().any():
+        s_num = pd.to_numeric(df[col], errors="coerce").dropna()
+        if s_num.empty:
             continue
         col_l = str(col).lower()
-        if any(k in col_l for k in ("return", "weight", "alloc", "pct", "%", "alpha", "vol", "error", "rate", "r_")):
-            is_signed = any(s in col_l for s in ("return", "alpha", "excess", "diff", "gain", "active", "outperform", "r_"))
-            fmt_map[col] = "{:+.2%}" if is_signed else "{:.2%}"
+        if any(k in col_l for k in ("return", "weight", "alloc", "pct", "%", "alpha", "vol", "error", "rate", "r_", "buffer")):
+            is_signed = any(s in col_l for s in ("return", "alpha", "excess", "diff", "gain", "active", "outperform", "r_", "buffer"))
+            if s_num.abs().max() > 1.5:
+                fmt_map[col] = "{:+.2f}%" if is_signed else "{:.2f}%"
+            else:
+                fmt_map[col] = "{:+.2%}" if is_signed else "{:.2%}"
         elif any(k in col_l for k in ("pnl", "p&l", "profit", "loss", "gain", "value", "capital", "price", "cash", "dividend")):
             is_signed = any(s in col_l for s in ("pnl", "p&l", "profit", "loss", "gain"))
             fmt_map[col] = "{:+,.0f}" if is_signed else "{:,.2f}"
@@ -869,30 +939,36 @@ def _infer_format_map(df: pd.DataFrame) -> dict[str, str]:
     return fmt_map
 
 
-def _format_date_display(series: pd.Series) -> pd.Series:
-    """Format timestamps cleanly as YYYY-MM-DD or preserve existing string dates without 00:00:00 clutter."""
-    if pd.api.types.is_datetime64_any_dtype(series):
-        return series.dt.strftime("%d/%m/%Y")
-    parsed = pd.to_datetime(series, errors="coerce", dayfirst=True)
-    if parsed.notna().sum() >= max(1, int(len(series) * 0.7)):
-        return parsed.dt.strftime("%d/%m/%Y").fillna(series.astype(str))
-    return series.astype(str).str.replace(" 00:00:00", "", regex=False).str.strip()
-
-
 # ==============================================================================
 # 5. SECTION 1 & 2 – PORTFOLIO OVERVIEW & BENCHMARK COMPARISON (BASE = 100)
 # ==============================================================================
-def _locate_performance_df(context: dict[str, Any], used_paths: set[str]) -> pd.DataFrame:
+def _filter_to_monitoring_window(df: pd.DataFrame, date_col: str) -> pd.DataFrame:
     """
-    Locate the primary portfolio vs. VN-Index time series DataFrame (checking `df_benchmark`,
-    `df_sim`, and `df_weekly`) without deleting any underlying columns.
+    If `df` spans beyond the actual monitoring window (26/10/2026 – 04/12/2026),
+    slice strictly to the monitoring window while sorting chronologically ascending.
     """
-    # Prefer the table containing `Portfolio_100_xl` / `Index_100_xl` or full monitoring series
-    candidates: list[tuple[int, str, pd.DataFrame]] = []
+    work = df.copy()
+    work["_ts"] = _parse_dates_chronological(work[date_col])
+    valid_ts = work["_ts"].notna()
+    if valid_ts.any():
+        work = work.loc[valid_ts].sort_values("_ts", ascending=True).reset_index(drop=True)
+        in_window = work[(work["_ts"] >= MONITOR_START_TS) & (work["_ts"] <= MONITOR_END_TS)]
+        if len(in_window) >= 2:
+            work = in_window.reset_index(drop=True)
+    return work
+
+
+def _locate_performance_df(context: dict[str, Any]) -> pd.DataFrame:
+    """
+    Locate the primary portfolio vs. VN-Index time series DataFrame for the actual
+    monitoring period (26/10/2026 – 04/12/2026).
+    """
+    candidates: list[tuple[int, int, pd.DataFrame]] = []
     for path, df in _all_dataframes(context, include_sim=True):
-        if path in used_paths or df.empty:
+        if df.empty:
             continue
         cols_l = " ".join(str(c).lower() for c in df.columns)
+        path_l = path.lower()
         score = 0
         if "portfolio_100" in cols_l or "index_100" in cols_l:
             score += 5
@@ -902,36 +978,43 @@ def _locate_performance_df(context: dict[str, Any], used_paths: set[str]) -> pd.
             score += 2
         if "date" in cols_l or "week" in cols_l:
             score += 2
+        if any(k in path_l for k in ("benchmark", "weekly", "sim", "monitor", "perf")):
+            score += 2
+
+        in_mon_window = 0
+        date_c = _pick_col(df, ["Date", "date", "Trading Date", "Week", "Period"])
+        if date_c:
+            ts = _parse_dates_chronological(df[date_c]).dropna()
+            if not ts.empty:
+                win_count = int(((ts >= MONITOR_START_TS) & (ts <= MONITOR_END_TS)).sum())
+                if win_count >= 2:
+                    score += 4
+                    in_mon_window = win_count
+
         if score >= 4:
-            candidates.append((score, path, df))
+            candidates.append((score, in_mon_window or len(df), df))
 
     if candidates:
-        candidates.sort(key=lambda item: (item[0], len(item[2])), reverse=True)
-        _, best_path, best_df = candidates[0]
-        used_paths.add(best_path)
-        return best_df
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return candidates[0][2]
 
-    path_w, df_w = _find_df_by_keys_or_cols(
+    _, df_w = _find_best_dataframe(
         context,
-        key_candidates=["df_benchmark", "df_weekly", "weekly_df", "df_mon_weekly"],
+        key_candidates=["df_benchmark", "df_weekly", "df_sim", "weekly_df", "df_mon_weekly"],
         col_hints=["Date", "Portfolio", "VNINDEX", "Benchmark"],
-        exclude_paths=used_paths,
-        min_score=1,
+        min_col_score=2,
         include_sim=True,
     )
-    if not df_w.empty and path_w:
-        used_paths.add(path_w)
     return df_w
 
 
 def _build_clean_performance_series(raw_df: pd.DataFrame) -> pd.DataFrame:
     """
-    Construct the clean 4-column performance comparison series:
+    Construct the clean, chronologically sorted 4-column performance comparison series:
       - Date
       - Portfolio Index (Base = 100)
       - VN-Index Index (Base = 100)
       - Performance Difference
-    Uses exact workbook `Portfolio_100_xl` and `Index_100_xl` columns when available.
     """
     if raw_df is None or raw_df.empty:
         return pd.DataFrame()
@@ -940,7 +1023,7 @@ def _build_clean_performance_series(raw_df: pd.DataFrame) -> pd.DataFrame:
     if date_col is None:
         return pd.DataFrame()
 
-    work = raw_df.copy()
+    work = _filter_to_monitoring_window(raw_df, date_col)
     work["Date"] = _format_date_display(work[date_col])
 
     p_100_col = _pick_col(
@@ -971,24 +1054,38 @@ def _build_clean_performance_series(raw_df: pd.DataFrame) -> pd.DataFrame:
 
         if p_ret_col:
             s_pr = pd.to_numeric(work[p_ret_col], errors="coerce")
+            if s_pr.dropna().abs().max() > 1.5:
+                s_pr = s_pr / 100.0
             base_pr = s_pr.dropna().iloc[0] if not s_pr.dropna().empty else 0.0
             work["Portfolio Index"] = 100.0 * (1.0 + s_pr) / (1.0 + base_pr)
         elif p_daily_col:
             s_pd = pd.to_numeric(work[p_daily_col], errors="coerce").fillna(0.0)
+            if s_pd.abs().max() > 0.5:
+                s_pd = s_pd / 100.0
             work["Portfolio Index"] = 100.0 * (1.0 + s_pd).cumprod()
         elif p_val_col:
             s_pv = pd.to_numeric(work[p_val_col], errors="coerce")
             base_pv = s_pv.dropna().iloc[0] if not s_pv.dropna().empty else np.nan
             work["Portfolio Index"] = 100.0 * (s_pv / base_pv)
+        elif all(_pick_col(work, [f"r_{t}"]) is not None for t in APPROVED_STOCKS):
+            rp_weighted = sum(
+                APPROVED_WEIGHTS[t] * pd.to_numeric(work[_pick_col(work, [f"r_{t}"])], errors="coerce").fillna(0.0)
+                for t in APPROVED_STOCKS
+            )
+            work["Portfolio Index"] = 100.0 * (1.0 + rp_weighted).cumprod()
         else:
             return pd.DataFrame()
 
         if b_ret_col:
             s_br = pd.to_numeric(work[b_ret_col], errors="coerce")
+            if s_br.dropna().abs().max() > 1.5:
+                s_br = s_br / 100.0
             base_br = s_br.dropna().iloc[0] if not s_br.dropna().empty else 0.0
             work["VN-Index Index"] = 100.0 * (1.0 + s_br) / (1.0 + base_br)
         elif b_daily_col:
             s_bd = pd.to_numeric(work[b_daily_col], errors="coerce").fillna(0.0)
+            if s_bd.abs().max() > 0.5:
+                s_bd = s_bd / 100.0
             work["VN-Index Index"] = 100.0 * (1.0 + s_bd).cumprod()
         elif b_val_col:
             s_bv = pd.to_numeric(work[b_val_col], errors="coerce")
@@ -997,9 +1094,76 @@ def _build_clean_performance_series(raw_df: pd.DataFrame) -> pd.DataFrame:
         else:
             return pd.DataFrame()
 
-    clean_series = work.dropna(subset=["Portfolio Index", "VN-Index Index"]).copy()
+    clean_series = (
+        work.dropna(subset=["Portfolio Index", "VN-Index Index"])
+        .drop_duplicates(subset=["Date"], keep="last")
+        .reset_index(drop=True)
+    )
     clean_series["Performance Difference"] = clean_series["Portfolio Index"] - clean_series["VN-Index Index"]
     return clean_series
+
+
+def _extract_holdings_totals(context: dict[str, Any]) -> dict[str, float | None]:
+    """Extract Portfolio Total, Cash, and Dividends from `df_holdings` to ensure KPI reconciliation."""
+    out: dict[str, float | None] = {
+        "initial_val": None,
+        "latest_val": None,
+        "total_pnl": None,
+        "cum_return": None,
+        "remaining_cash": None,
+    }
+    _, df_h = _find_best_dataframe(
+        context,
+        key_candidates=["df_holdings", "df_stocks", "stock_performance", "holdings", "df_positions", "stock_returns"],
+        col_hints=["Ticker", "Stock", "Initial Value", "Ending Value", "Dividend", "Total Return"],
+        min_col_score=1,
+    )
+    if df_h is None or df_h.empty:
+        return out
+
+    s_col = _pick_col(df_h, ["Stock", "Ticker", "Component", "Symbol", "Asset"])
+    init_col = _pick_col(df_h, ["Initial Value", "Invested Capital", "Cost Basis", "Purchase Value"])
+    end_col = _pick_col(df_h, ["Adjusted Value", "Ending Value", "Current Value", "Market Value", "Position Value"])
+    pnl_col = _pick_col(df_h, ["Net P/L", "Profit/Loss", "Total P/L", "PnL", "Gain/Loss"])
+    ret_col = _pick_col(df_h, ["Total Return", "Cumulative Return", "Return"])
+    div_col = _pick_col(df_h, ["Dividend", "Cash Dividend", "Dividends"])
+
+    if s_col:
+        stock_vals = df_h[s_col].astype(str).str.strip().str.upper()
+
+        cash_rows = df_h[stock_vals.str.contains(r"\bCASH\b", regex=True, na=False)]
+        if not cash_rows.empty:
+            c_col = end_col or init_col
+            if c_col:
+                out["remaining_cash"] = _to_float(cash_rows[c_col].iloc[-1])
+
+        tot_rows = df_h[stock_vals.str.contains(r"\b(?:TOTAL|PORTFOLIO)\b", regex=True, na=False)]
+        if not tot_rows.empty:
+            tr = tot_rows.iloc[-1]
+            if init_col:
+                out["initial_val"] = _to_float(tr.get(init_col))
+            if end_col:
+                out["latest_val"] = _to_float(tr.get(end_col))
+            if pnl_col:
+                out["total_pnl"] = _to_float(tr.get(pnl_col))
+            if ret_col:
+                out["cum_return"] = _to_pct_decimal(tr.get(ret_col), pct_point_threshold=1.5)
+
+        if out["latest_val"] is None and end_col:
+            eq_rows = df_h[stock_vals.apply(lambda s: any(t in s for t in APPROVED_STOCKS))]
+            if not eq_rows.empty:
+                eq_end = pd.to_numeric(eq_rows[end_col], errors="coerce").sum()
+                eq_init = pd.to_numeric(eq_rows[init_col], errors="coerce").sum() if init_col else np.nan
+                divs = pd.to_numeric(eq_rows[div_col], errors="coerce").sum() if div_col else 0.0
+                cash_v = out["remaining_cash"]
+                if cash_v is None and pd.notna(eq_init) and 0 < eq_init <= INITIAL_CAPITAL_VND:
+                    cash_v = INITIAL_CAPITAL_VND - float(eq_init)
+                    out["remaining_cash"] = cash_v
+                cash_v = cash_v or 0.0
+                if pd.notna(eq_end) and eq_end > 0:
+                    out["latest_val"] = float(eq_end) + float(divs if pd.notna(divs) else 0.0) + float(cash_v)
+
+    return out
 
 
 def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataFrame) -> None:
@@ -1017,45 +1181,62 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
     if not isinstance(kpis, dict):
         kpis = {}
     kpi_space: dict[str, Any] = {**context, **kpis}
+    holdings_totals = _extract_holdings_totals(context)
 
-    initial_val = _to_float(
-        _pick_key(kpi_space, ["initial_value", "Initial Value", "starting_capital", "Initial Capital"])
-    ) or INITIAL_CAPITAL_VND
+    initial_val = (
+        _to_float(_pick_key(kpi_space, ["initial_value", "Initial Value", "starting_capital", "Initial Capital"]))
+        or holdings_totals["initial_val"]
+        or INITIAL_CAPITAL_VND
+    )
 
-    latest_val = _to_float(
-        _pick_key(
-            kpi_space,
-            ["adjusted_value", "Adjusted Portfolio Value", "latest_value", "current_value", "ending_value", "Portfolio Value"],
+    latest_val = (
+        _to_float(
+            _pick_key(
+                kpi_space,
+                ["adjusted_value", "Adjusted Portfolio Value", "latest_value", "current_value", "ending_value", "Portfolio Value"],
+            )
         )
+        or holdings_totals["latest_val"]
     )
-    total_pnl = _to_float(
-        _pick_key(kpi_space, ["total_pnl", "Net P/L", "Portfolio Profit/Loss", "Profit/Loss", "Total P/L", "net_loss"])
+    total_pnl = (
+        _to_float(
+            _pick_key(kpi_space, ["total_pnl", "Net P/L", "Portfolio Profit/Loss", "Profit/Loss", "Total P/L", "net_loss"])
+        )
+        or holdings_totals["total_pnl"]
     )
-    cum_return = _to_float(
+    cum_return = _to_pct_decimal(
         _pick_key(
             kpi_space,
             ["total_return", "Total Return", "cumulative_return", "Portfolio Cumulative Return", "Cumulative Return"],
-        )
+        ),
+        pct_point_threshold=1.5,
     )
-    bench_return = _to_float(
+    if cum_return is None:
+        cum_return = holdings_totals["cum_return"]
+
+    bench_return = _to_pct_decimal(
         _pick_key(
             kpi_space,
-            ["benchmark_return", "Benchmark Return", "Benchmark Cumulative Return", "vnindex_return"],
-        )
+            ["benchmark_return", "Benchmark Return", "Benchmark Cumulative Return", "vnindex_return", "VN-Index Return"],
+        ),
+        pct_point_threshold=1.5,
     )
 
     clean_perf = _build_clean_performance_series(raw_perf_df)
 
-    # Derive headline returns from clean_perf if not explicitly present in KPI dict
+    # Reconcile any missing headline metrics from clean_perf and initial_val
     if not clean_perf.empty:
         if cum_return is None:
             cum_return = (float(clean_perf["Portfolio Index"].iloc[-1]) / float(clean_perf["Portfolio Index"].iloc[0])) - 1.0
         if bench_return is None:
             bench_return = (float(clean_perf["VN-Index Index"].iloc[-1]) / float(clean_perf["VN-Index Index"].iloc[0])) - 1.0
-        if latest_val is None and cum_return is not None:
-            latest_val = initial_val * (1.0 + cum_return)
-        if total_pnl is None and latest_val is not None:
-            total_pnl = latest_val - initial_val
+
+    if latest_val is None and cum_return is not None:
+        latest_val = initial_val * (1.0 + cum_return)
+    if total_pnl is None and latest_val is not None:
+        total_pnl = latest_val - initial_val
+    if cum_return is None and total_pnl is not None and initial_val > ZERO_TOL:
+        cum_return = total_pnl / initial_val
 
     c1, c2, c3, c4 = st.columns(4, gap="medium")
     with c1:
@@ -1261,13 +1442,20 @@ def render_overview_and_benchmark(context: dict[str, Any], raw_perf_df: pd.DataF
                 st.caption(
                     "Full daily return and normalized index series for academic verification (26/10/2026 – 04/12/2026)."
                 )
-                tech_signed = _detect_signed_columns(raw_perf_df)
-                tech_fmt = _infer_format_map(raw_perf_df)
+                date_c = _pick_col(raw_perf_df, ["Date", "date", "Trading Date", "Week", "Period"])
+                tech_df = _filter_to_monitoring_window(raw_perf_df, date_c) if date_c else raw_perf_df.copy()
+                if date_c:
+                    tech_df[date_c] = _format_date_display(tech_df[date_c])
+                tech_df = tech_df.drop(columns=["_ts"], errors="ignore")
+                tech_signed = _detect_signed_columns(tech_df)
+                tech_fmt = _infer_format_map(tech_df)
                 st.dataframe(
-                    style_financial_dataframe(raw_perf_df, signed_cols=tech_signed, format_map=tech_fmt),
+                    style_financial_dataframe(tech_df, signed_cols=tech_signed, format_map=tech_fmt),
                     use_container_width=True,
                     hide_index=True,
                 )
+    else:
+        st.warning("Normalized benchmark comparison series was not available in the loaded dataset.")
 
 
 # ==============================================================================
@@ -1283,18 +1471,16 @@ def _normalize_sl_status(raw_status: Any) -> str:
 
 
 def _derive_status_from_existing_thresholds(
-    row: pd.Series, curr_col: str, sl_col: str, warn_col: str | None
+    curr: float | None, sl: float | None, warn_val: float | None = None
 ) -> str:
-    curr = _to_float(row.get(curr_col))
-    sl = _to_float(row.get(sl_col))
     if curr is None or sl is None:
         return "Safe"
-    if curr <= sl:
+    if curr <= sl + ZERO_TOL:
         return "Triggered"
-    if warn_col is not None:
-        warn_val = _to_float(row.get(warn_col))
-        if warn_val is not None and warn_val <= 0:
-            return "Approaching Stop-Loss"
+    if warn_val is not None and warn_val <= 0:
+        return "Approaching Stop-Loss"
+    if curr > ZERO_TOL and ((curr - sl) / curr) <= 0.03:
+        return "Approaching Stop-Loss"
     return "Safe"
 
 
@@ -1311,40 +1497,85 @@ def _style_sl_status_cell(val: str) -> str:
     return f"color: {fg}; background-color: {bg}; font-weight: 700;"
 
 
+def _extract_calibration_levels(df_sl_calib: pd.DataFrame) -> dict[str, dict[str, float | None]]:
+    """Extract Entry Price and Stop-Loss Price per ticker from calibration table if available."""
+    calib_map: dict[str, dict[str, float | None]] = {}
+    if df_sl_calib is None or df_sl_calib.empty:
+        return calib_map
+
+    s_col = _pick_col(df_sl_calib, ["Stock", "Ticker", "Symbol", "Asset"])
+    e_col = _pick_col(df_sl_calib, ["Entry Price", "Purchase Price", "Buy Price", "Cost Price", "Initial Price"])
+    sl_col = _pick_col(df_sl_calib, ["Stop-Loss Price", "Stop Loss Price", "SL Price", "Floor Price", "Stop-Loss"])
+    sl_pct_col = _pick_col(df_sl_calib, ["Stop-Loss %", "SL %", "Max Drawdown", "Risk Budget", "Loss Limit"])
+
+    if not s_col:
+        return calib_map
+
+    for _, r in df_sl_calib.iterrows():
+        raw_t = str(r.get(s_col, "")).strip().upper()
+        tkr = next((t for t in APPROVED_STOCKS if t in raw_t), None)
+        if tkr is None:
+            continue
+        e_p = _to_float(r.get(e_col)) if e_col else None
+        s_p = _to_float(r.get(sl_col)) if sl_col else None
+        if s_p is None and e_p is not None and sl_pct_col:
+            sl_pct = _to_pct_decimal(r.get(sl_pct_col), pct_point_threshold=1.5)
+            if sl_pct is not None:
+                s_p = e_p * (1.0 - abs(sl_pct))
+        calib_map[tkr] = {"Entry Price": e_p, "Stop-Loss Price": s_p}
+    return calib_map
+
+
 def _build_stock_snapshots(
     df_sl: pd.DataFrame,
     df_holdings: pd.DataFrame,
+    df_sl_calib: pd.DataFrame,
 ) -> tuple[dict[str, dict[str, Any]], pd.DataFrame]:
     """
     Build:
       1. Latest snapshot per stock (`DHG`, `BMP`, `GMD` as of 04/12/2026)
-      2. Clean daily stop-loss history DataFrame across `26/10/2026 – 04/12/2026`
+      2. Chronologically sorted daily stop-loss history DataFrame across `26/10/2026 – 04/12/2026`
+    Supports both long-format (`Date`, `Stock`, ...) and wide-format (`DHG_Close`, `DHG_SL`, ...) tables.
     """
     snapshots: dict[str, dict[str, Any]] = {}
     daily_clean_rows: list[dict[str, Any]] = []
+    calib_levels = _extract_calibration_levels(df_sl_calib)
 
     if df_sl is not None and not df_sl.empty:
         date_col = _pick_col(df_sl, ["Date", "date", "Trading Date", "Week", "Period"])
         stock_col = _pick_col(df_sl, ["Stock", "Ticker", "Symbol", "Asset", "stock", "ticker"])
-        entry_col = _pick_col(
-            df_sl,
-            ["Entry Price (Purchase Price)", "Entry Price", "Purchase Price", "Buy Price", "Cost Price", "entry_price"],
-        )
-        curr_col = _pick_col(df_sl, ["Current Price", "Market Price", "Close Price", "Last Price", "Price", "current_price"])
-        sl_col = _pick_col(df_sl, ["Stop-Loss Price", "Stop Loss Price", "SL Price", "Stop-Loss", "stop_loss_price"])
-        ret_col = _pick_col(df_sl, ["Current Return", "Cumulative Return", "Price Return", "Return", "current_return"])
-        dret_col = _pick_col(df_sl, ["Daily Return", "Day Return", "daily_return", "r_stock"])
-        buf_pct_col = _pick_col(df_sl, ["Buffer to SL", "Buffer (%)", "Stop-Loss Buffer", "Buffer", "buffer_pct"])
-        buf_vnd_col = _pick_col(df_sl, ["Buffer (VND)", "Price Buffer", "Distance to SL"])
-        status_col = _pick_col(df_sl, ["Status", "SL Status", "Alert Status", "Signal", "status"])
-        warn_col = _pick_col(df_sl, ["Warning Margin", "Distance to Warning", "Warning Buffer"])
+
+        work = _filter_to_monitoring_window(df_sl, date_col) if date_col else df_sl.copy()
+        if "_ts" not in work.columns:
+            work["_ts"] = MONITOR_END_TS
+        work["_clean_date"] = _format_date_display(work[date_col]) if date_col else "04/12/2026"
 
         if stock_col:
-            work = df_sl.copy()
-            if date_col:
-                work["_clean_date"] = _format_date_display(work[date_col])
-            else:
-                work["_clean_date"] = "04/12/2026"
+            # Long format: one row per (Date, Stock)
+            entry_col = _pick_col(
+                work,
+                ["Entry Price (Purchase Price)", "Entry Price", "Purchase Price", "Buy Price", "Cost Price", "entry_price"],
+            )
+            curr_col = _pick_col(
+                work,
+                ["Current Price", "Market Price", "Close Price", "Last Price", "Price", "current_price"],
+            )
+            sl_col = _pick_col(
+                work,
+                ["Stop-Loss Price", "Stop Loss Price", "SL Price", "Stop-Loss", "stop_loss_price"],
+            )
+            ret_col = _pick_col(
+                work,
+                ["Current Return", "Cumulative Return", "Price Return", "Return", "current_return"],
+            )
+            dret_col = _pick_col(work, ["Daily Return", "Day Return", "daily_return", "r_stock"])
+            buf_pct_col = _pick_col(
+                work,
+                ["Remaining Buffer (%)", "Buffer to SL", "Buffer (%)", "Stop-Loss Buffer", "Buffer", "buffer_pct", "SL Buffer"],
+            )
+            buf_vnd_col = _pick_col(work, ["Buffer (VND)", "Price Buffer", "Distance to SL"])
+            status_col = _pick_col(work, ["Status", "SL Status", "Alert Status", "Signal", "status"])
+            warn_col = _pick_col(work, ["Warning Margin", "Distance to Warning", "Warning Buffer"])
 
             for _, r in work.iterrows():
                 raw_tkr = str(r.get(stock_col, "")).strip().upper()
@@ -1352,30 +1583,31 @@ def _build_stock_snapshots(
                 if matched_tkr is None:
                     continue
 
-                e_p = _to_float(r.get(entry_col)) if entry_col else None
+                cal = calib_levels.get(matched_tkr, {})
+                e_p = (_to_float(r.get(entry_col)) if entry_col else None) or cal.get("Entry Price")
                 c_p = _to_float(r.get(curr_col)) if curr_col else None
-                s_p = _to_float(r.get(sl_col)) if sl_col else None
-                ret_v = _to_float(r.get(ret_col)) if ret_col else None
+                s_p = (_to_float(r.get(sl_col)) if sl_col else None) or cal.get("Stop-Loss Price")
+                ret_v = _to_pct_decimal(r.get(ret_col), pct_point_threshold=1.5) if ret_col else None
                 if ret_v is None and e_p and c_p and e_p > ZERO_TOL:
                     ret_v = (c_p - e_p) / e_p
 
-                d_ret = _to_float(r.get(dret_col)) if dret_col else None
+                d_ret = _to_pct_decimal(r.get(dret_col), pct_point_threshold=0.5) if dret_col else None
                 buf_vnd = _to_float(r.get(buf_vnd_col)) if buf_vnd_col else (
                     (c_p - s_p) if (c_p is not None and s_p is not None) else None
                 )
-                buf_pct = _to_float(r.get(buf_pct_col)) if buf_pct_col else (
+                buf_pct = _to_pct_decimal(r.get(buf_pct_col), pct_point_threshold=1.5) if buf_pct_col else (
                     ((c_p - s_p) / c_p) if (c_p is not None and s_p is not None and c_p > ZERO_TOL) else None
                 )
+                warn_v = _to_float(r.get(warn_col)) if warn_col else None
 
-                if status_col and pd.notna(r.get(status_col)):
+                if status_col and pd.notna(r.get(status_col)) and str(r.get(status_col)).strip():
                     st_lbl = _normalize_sl_status(r.get(status_col))
-                elif curr_col and sl_col:
-                    st_lbl = _derive_status_from_existing_thresholds(r, curr_col, sl_col, warn_col)
                 else:
-                    st_lbl = "Safe"
+                    st_lbl = _derive_status_from_existing_thresholds(c_p, s_p, warn_v)
 
                 daily_clean_rows.append(
                     {
+                        "_ts": r["_ts"],
                         "Date": r["_clean_date"],
                         "Stock": matched_tkr,
                         "Entry Price": e_p,
@@ -1388,7 +1620,6 @@ def _build_stock_snapshots(
                     }
                 )
 
-                # Overwrite sequentially so `snapshots[matched_tkr]` holds the latest observation (04/12/2026)
                 snapshots[matched_tkr] = {
                     "Stock": matched_tkr,
                     "Portfolio Weight": APPROVED_WEIGHTS[matched_tkr],
@@ -1401,14 +1632,64 @@ def _build_stock_snapshots(
                     "Status": st_lbl,
                     "As of Date": r["_clean_date"],
                 }
+        else:
+            # Wide format fallback: columns prefixed/suffixed by DHG, BMP, GMD
+            for tkr in APPROVED_STOCKS:
+                cal = calib_levels.get(tkr, {})
+                c_col = _pick_col(work, [f"{tkr}_Close", f"{tkr}_Price", f"{tkr}_Current", tkr])
+                e_col = _pick_col(work, [f"{tkr}_Entry", f"{tkr}_Buy", f"{tkr}_Purchase"])
+                sl_col = _pick_col(work, [f"{tkr}_SL", f"{tkr}_StopLoss", f"{tkr}_Stop_Loss"])
+                r_col = _pick_col(work, [f"r_{tkr}", f"{tkr}_Return"])
+                if not any([c_col, sl_col, r_col]):
+                    continue
 
-    # Supplement any missing price/return fields from `df_holdings` if available
+                for _, r in work.iterrows():
+                    e_p = (_to_float(r.get(e_col)) if e_col else None) or cal.get("Entry Price")
+                    c_p = _to_float(r.get(c_col)) if c_col else None
+                    s_p = (_to_float(r.get(sl_col)) if sl_col else None) or cal.get("Stop-Loss Price")
+                    d_ret = _to_pct_decimal(r.get(r_col), pct_point_threshold=0.5) if r_col else None
+                    ret_v = ((c_p - e_p) / e_p) if (e_p and c_p and e_p > ZERO_TOL) else None
+                    buf_vnd = (c_p - s_p) if (c_p is not None and s_p is not None) else None
+                    buf_pct = ((c_p - s_p) / c_p) if (c_p is not None and s_p is not None and c_p > ZERO_TOL) else None
+                    st_lbl = _derive_status_from_existing_thresholds(c_p, s_p)
+
+                    daily_clean_rows.append(
+                        {
+                            "_ts": r["_ts"],
+                            "Date": r["_clean_date"],
+                            "Stock": tkr,
+                            "Entry Price": e_p,
+                            "Current Price": c_p,
+                            "Daily Return": d_ret,
+                            "Current Return": ret_v,
+                            "Stop-Loss Price": s_p,
+                            "Remaining Buffer (%)": buf_pct,
+                            "Status": st_lbl,
+                        }
+                    )
+                    snapshots[tkr] = {
+                        "Stock": tkr,
+                        "Portfolio Weight": APPROVED_WEIGHTS[tkr],
+                        "Entry Price": e_p,
+                        "Latest Price": c_p,
+                        "Current Return": ret_v,
+                        "Stop-Loss Price": s_p,
+                        "Remaining Buffer (VND)": buf_vnd,
+                        "Remaining Buffer (%)": buf_pct,
+                        "Status": st_lbl,
+                        "As of Date": r["_clean_date"],
+                    }
+
+    # Supplement any missing price/return/stop-loss fields from `df_holdings` and `calib_levels`
     if df_holdings is not None and not df_holdings.empty:
         h_stock = _pick_col(df_holdings, ["Stock", "Ticker", "Component", "Symbol"])
-        h_init = _pick_col(df_holdings, ["Initial Value", "Invested Capital", "Cost Basis"])
+        h_init = _pick_col(df_holdings, ["Initial Value", "Invested Capital", "Cost Basis", "Purchase Value"])
         h_end = _pick_col(df_holdings, ["Ending Value", "Current Value", "Market Value", "Position Value"])
         h_ret = _pick_col(df_holdings, ["Price Return", "Total Return", "Return"])
         h_qty = _pick_col(df_holdings, ["Quantity", "Shares", "Units", "Volume"])
+        h_entry = _pick_col(df_holdings, ["Entry Price", "Purchase Price", "Buy Price", "Cost Price"])
+        h_curr = _pick_col(df_holdings, ["Latest Price", "Current Price", "Ending Price", "Close Price"])
+        h_sl = _pick_col(df_holdings, ["Stop-Loss Price", "Stop Loss Price", "SL Price", "Stop-Loss"])
 
         if h_stock:
             for _, r in df_holdings.iterrows():
@@ -1416,6 +1697,7 @@ def _build_stock_snapshots(
                 tkr = next((t for t in APPROVED_STOCKS if t in raw_t), None)
                 if tkr is None:
                     continue
+                cal = calib_levels.get(tkr, {})
                 snap = snapshots.setdefault(
                     tkr,
                     {
@@ -1434,16 +1716,73 @@ def _build_stock_snapshots(
                 init_v = _to_float(r.get(h_init)) if h_init else None
                 end_v = _to_float(r.get(h_end)) if h_end else None
                 qty_v = _to_float(r.get(h_qty)) if h_qty else None
-                if snap["Entry Price"] is None and init_v and qty_v and qty_v > 0:
-                    snap["Entry Price"] = init_v / qty_v
-                if snap["Latest Price"] is None and end_v and qty_v and qty_v > 0:
-                    snap["Latest Price"] = end_v / qty_v
-                if snap["Current Return"] is None and h_ret:
-                    snap["Current Return"] = _to_float(r.get(h_ret))
+
+                if snap["Entry Price"] is None:
+                    snap["Entry Price"] = (
+                        (_to_float(r.get(h_entry)) if h_entry else None)
+                        or ((init_v / qty_v) if (init_v and qty_v and qty_v > 0) else None)
+                        or cal.get("Entry Price")
+                    )
+                if snap["Latest Price"] is None:
+                    snap["Latest Price"] = (
+                        (_to_float(r.get(h_curr)) if h_curr else None)
+                        or ((end_v / qty_v) if (end_v and qty_v and qty_v > 0) else None)
+                    )
+                if snap["Stop-Loss Price"] is None:
+                    snap["Stop-Loss Price"] = (
+                        (_to_float(r.get(h_sl)) if h_sl else None)
+                        or cal.get("Stop-Loss Price")
+                    )
+                if snap["Current Return"] is None:
+                    snap["Current Return"] = (
+                        (_to_pct_decimal(r.get(h_ret), pct_point_threshold=1.5) if h_ret else None)
+                        or (((end_v - init_v) / init_v) if (init_v and end_v and init_v > ZERO_TOL) else None)
+                        or (
+                            ((snap["Latest Price"] - snap["Entry Price"]) / snap["Entry Price"])
+                            if (snap["Entry Price"] and snap["Latest Price"] and snap["Entry Price"] > ZERO_TOL)
+                            else None
+                        )
+                    )
+                if snap["Remaining Buffer (VND)"] is None and snap["Latest Price"] is not None and snap["Stop-Loss Price"] is not None:
+                    snap["Remaining Buffer (VND)"] = snap["Latest Price"] - snap["Stop-Loss Price"]
+                if snap["Remaining Buffer (%)"] is None and snap["Latest Price"] and snap["Stop-Loss Price"] is not None and snap["Latest Price"] > ZERO_TOL:
+                    snap["Remaining Buffer (%)"] = (snap["Latest Price"] - snap["Stop-Loss Price"]) / snap["Latest Price"]
+                if snap["Latest Price"] is not None and snap["Stop-Loss Price"] is not None:
+                    snap["Status"] = _derive_status_from_existing_thresholds(snap["Latest Price"], snap["Stop-Loss Price"])
+
+    # Ensure all 3 approved stocks have a snapshot entry
+    for tkr in APPROVED_STOCKS:
+        cal = calib_levels.get(tkr, {})
+        snap = snapshots.setdefault(
+            tkr,
+            {
+                "Stock": tkr,
+                "Portfolio Weight": APPROVED_WEIGHTS[tkr],
+                "Entry Price": cal.get("Entry Price"),
+                "Latest Price": None,
+                "Current Return": None,
+                "Stop-Loss Price": cal.get("Stop-Loss Price"),
+                "Remaining Buffer (VND)": None,
+                "Remaining Buffer (%)": None,
+                "Status": "Safe",
+                "As of Date": "04/12/2026",
+            },
+        )
+        if snap["Entry Price"] is None and cal.get("Entry Price") is not None:
+            snap["Entry Price"] = cal["Entry Price"]
+        if snap["Stop-Loss Price"] is None and cal.get("Stop-Loss Price") is not None:
+            snap["Stop-Loss Price"] = cal["Stop-Loss Price"]
 
     daily_history_df = pd.DataFrame(daily_clean_rows)
-    if not daily_history_df.empty and daily_history_df["Daily Return"].isna().all():
-        daily_history_df = daily_history_df.drop(columns=["Daily Return"])
+    if not daily_history_df.empty:
+        daily_history_df = (
+            daily_history_df.sort_values(["Stock", "_ts"], ascending=[True, True])
+            .drop_duplicates(subset=["Date", "Stock"], keep="last")
+            .drop(columns=["_ts"], errors="ignore")
+            .reset_index(drop=True)
+        )
+        if "Daily Return" in daily_history_df.columns and daily_history_df["Daily Return"].isna().all():
+            daily_history_df = daily_history_df.drop(columns=["Daily Return"])
 
     return snapshots, daily_history_df
 
@@ -1451,13 +1790,13 @@ def _build_stock_snapshots(
 def _render_stock_monitor_card(snap: dict[str, Any], highlighted: bool = False) -> None:
     """Render an interactive stock position & visual stop-loss gauge card with the 7 core metrics."""
     tkr = snap["Stock"]
-    w_pct = _to_float(snap.get("Portfolio Weight")) or APPROVED_WEIGHTS.get(tkr, 0.0)
+    w_pct = _to_pct_decimal(snap.get("Portfolio Weight"), pct_point_threshold=1.5) or APPROVED_WEIGHTS.get(tkr, 0.0)
     e_p = _to_float(snap.get("Entry Price"))
     c_p = _to_float(snap.get("Latest Price"))
-    ret_v = _to_float(snap.get("Current Return"))
+    ret_v = _to_pct_decimal(snap.get("Current Return"), pct_point_threshold=1.5)
     s_p = _to_float(snap.get("Stop-Loss Price"))
     buf_vnd = _to_float(snap.get("Remaining Buffer (VND)"))
-    buf_pct = _to_float(snap.get("Remaining Buffer (%)"))
+    buf_pct = _to_pct_decimal(snap.get("Remaining Buffer (%)"), pct_point_threshold=1.5)
     status_lbl = str(snap.get("Status") or "Safe")
 
     st_fg, st_bg = _status_colors(status_lbl)
@@ -1478,7 +1817,6 @@ def _render_stock_monitor_card(snap: dict[str, Any], highlighted: bool = False) 
     else:
         buf_str = "—"
 
-    # Compute visual horizontal scale positions between Stop-Loss Price (0%) and upper bound
     if e_p is not None and c_p is not None and s_p is not None and e_p > s_p:
         upper_bound = max(e_p * 1.03, c_p * 1.02)
         span = max(upper_bound - s_p, 1.0)
@@ -1552,12 +1890,14 @@ def _render_stock_monitor_card(snap: dict[str, Any], highlighted: bool = False) 
 
 
 def _build_concise_attribution_df(
-    df_holdings: pd.DataFrame, snapshots: dict[str, dict[str, Any]]
+    df_holdings: pd.DataFrame,
+    snapshots: dict[str, dict[str, Any]],
+    holdings_totals: dict[str, float | None],
 ) -> pd.DataFrame:
     """
     Build the concise 6-column Portfolio Attribution Summary Table:
       Stock | Approved Weight | Invested Capital | Latest Price | Current Position Value | Actual Weight
-    Uses actual existing values from `df_holdings` and `snapshots`.
+    Derives missing capital/value figures from Quantity & Price and reconciles Cash & Portfolio Total.
     """
     rows: list[dict[str, Any]] = []
     if df_holdings is not None and not df_holdings.empty:
@@ -1567,6 +1907,8 @@ def _build_concise_attribution_df(
         cur_val_col = _pick_col(df_holdings, ["Ending Value", "Current Value", "Market Value", "Position Value"])
         act_w_col = _pick_col(df_holdings, ["Actual Weight", "Current Weight", "Ending Weight"])
         px_col = _pick_col(df_holdings, ["Latest Price", "Current Price", "Ending Price", "Close Price"])
+        epx_col = _pick_col(df_holdings, ["Entry Price", "Purchase Price", "Buy Price", "Cost Price"])
+        qty_col = _pick_col(df_holdings, ["Quantity", "Shares", "Units", "Volume"])
 
         if s_col:
             for _, r in df_holdings.iterrows():
@@ -1576,14 +1918,25 @@ def _build_concise_attribution_df(
                     continue
 
                 snap = snapshots.get(tkr, {})
-                app_w = _to_float(r.get(w_col)) if w_col else APPROVED_WEIGHTS[tkr]
+                app_w = _to_pct_decimal(r.get(w_col), pct_point_threshold=1.5) if w_col else None
                 if app_w is None:
                     app_w = APPROVED_WEIGHTS[tkr]
 
+                qty_v = _to_float(r.get(qty_col)) if qty_col else None
+                entry_px = (_to_float(r.get(epx_col)) if epx_col else None) or _to_float(snap.get("Entry Price"))
+                latest_px = (_to_float(r.get(px_col)) if px_col else None) or _to_float(snap.get("Latest Price"))
+
                 inv_cap = _to_float(r.get(inv_col)) if inv_col else None
+                if inv_cap is None and qty_v and entry_px:
+                    inv_cap = qty_v * entry_px
+
                 cur_val = _to_float(r.get(cur_val_col)) if cur_val_col else None
-                latest_px = _to_float(r.get(px_col)) if px_col else _to_float(snap.get("Latest Price"))
-                act_w = _to_float(r.get(act_w_col)) if act_w_col else None
+                if cur_val is None and qty_v and latest_px:
+                    cur_val = qty_v * latest_px
+                elif cur_val is None and inv_cap is not None and snap.get("Current Return") is not None:
+                    cur_val = inv_cap * (1.0 + float(snap["Current Return"]))
+
+                act_w = _to_pct_decimal(r.get(act_w_col), pct_point_threshold=1.5) if act_w_col else None
 
                 rows.append(
                     {
@@ -1596,15 +1949,12 @@ def _build_concise_attribution_df(
                     }
                 )
 
-    # Fallback assembly from snapshots if `df_holdings` did not expose stock rows
     if not rows and snapshots:
         for tkr in APPROVED_STOCKS:
-            if tkr not in snapshots:
-                continue
-            snap = snapshots[tkr]
+            snap = snapshots.get(tkr, {})
             app_w = APPROVED_WEIGHTS[tkr]
             inv_cap = INITIAL_CAPITAL_VND * app_w
-            ret_v = _to_float(snap.get("Current Return"))
+            ret_v = _to_pct_decimal(snap.get("Current Return"), pct_point_threshold=1.5)
             cur_val = inv_cap * (1.0 + ret_v) if ret_v is not None else None
             rows.append(
                 {
@@ -1618,53 +1968,65 @@ def _build_concise_attribution_df(
             )
 
     summary_df = pd.DataFrame(rows)
-    if not summary_df.empty and summary_df["Actual Weight"].isna().all():
-        tot_cur = pd.to_numeric(summary_df["Current Position Value"], errors="coerce").sum()
-        if tot_cur and tot_cur > ZERO_TOL:
-            summary_df["Actual Weight"] = (
-                pd.to_numeric(summary_df["Current Position Value"], errors="coerce") / tot_cur
-            )
+    if summary_df.empty:
+        return summary_df
+
+    tot_cur_stocks = pd.to_numeric(summary_df["Current Position Value"], errors="coerce").sum()
+    rem_cash = holdings_totals.get("remaining_cash")
+    tot_portfolio_val = (tot_cur_stocks + (rem_cash or 0.0)) if pd.notna(tot_cur_stocks) else np.nan
+
+    if summary_df["Actual Weight"].isna().all() and pd.notna(tot_portfolio_val) and tot_portfolio_val > ZERO_TOL:
+        summary_df["Actual Weight"] = (
+            pd.to_numeric(summary_df["Current Position Value"], errors="coerce") / tot_portfolio_val
+        )
+
+    if rem_cash is not None and rem_cash > 0 and pd.notna(tot_portfolio_val) and tot_portfolio_val > ZERO_TOL:
+        cash_row = pd.DataFrame(
+            [
+                {
+                    "Stock": "Uninvested Cash",
+                    "Approved Weight": 0.0,
+                    "Invested Capital": rem_cash,
+                    "Latest Price": np.nan,
+                    "Current Position Value": rem_cash,
+                    "Actual Weight": rem_cash / tot_portfolio_val,
+                }
+            ]
+        )
+        summary_df = pd.concat([summary_df, cash_row], ignore_index=True)
 
     return summary_df
 
 
-def render_section_holdings_and_stoploss(context: dict[str, Any], used_paths: set[str]) -> None:
+def render_section_holdings_and_stoploss(context: dict[str, Any]) -> None:
     render_section_header(
         "3. Approved Portfolio Holdings & Stop-Loss Monitoring",
         "Approved Allocation: DHG 58.7% | BMP 23.2% | GMD 18.1% | Latest Status as of: 04/12/2026",
     )
 
-    path_h, df_holdings = _find_df_by_keys_or_cols(
+    _, df_holdings = _find_best_dataframe(
         context,
         key_candidates=["df_holdings", "df_stocks", "stock_performance", "holdings", "df_positions", "stock_returns"],
         col_hints=["Ticker", "Stock", "Initial Value", "Ending Value", "Dividend", "Total Return"],
-        exclude_paths=used_paths,
-        min_score=1,
+        min_col_score=1,
     )
-    if path_h:
-        used_paths.add(path_h)
 
-    path_sl, df_sl = _find_df_by_keys_or_cols(
+    _, df_sl = _find_best_dataframe(
         context,
         key_candidates=["df_stop_loss", "df_stoploss", "stop_loss", "df_sl", "df_risk_monitoring", "df_drift_sl"],
         col_hints=["Stop-Loss", "Stop Loss", "SL Price", "Entry Price", "Buffer"],
-        exclude_paths=used_paths,
-        min_score=1,
+        min_col_score=1,
     )
-    if path_sl:
-        used_paths.add(path_sl)
 
-    path_cal, df_sl_calib = _find_df_by_keys_or_cols(
+    _, df_sl_calib = _find_best_dataframe(
         context,
         key_candidates=["df_sl_calibration", "df_volatility_calibration", "df_risk_budget", "sl_calibration", "calibration"],
         col_hints=["VaR", "10-Day", "Volatility", "Floor", "Risk Budget"],
-        exclude_paths=used_paths,
-        min_score=1,
+        min_col_score=1,
     )
-    if path_cal:
-        used_paths.add(path_cal)
 
-    snapshots, daily_history_df = _build_stock_snapshots(df_sl, df_holdings)
+    holdings_totals = _extract_holdings_totals(context)
+    snapshots, daily_history_df = _build_stock_snapshots(df_sl, df_holdings, df_sl_calib)
 
     # --------------------------------------------------------------------------
     # A & B. Interactive Stock Selection Cards & Visual Stop-Loss Gauge
@@ -1697,14 +2059,12 @@ def render_section_holdings_and_stoploss(context: dict[str, Any], used_paths: se
         if active_stock == "All Holdings":
             card_cols = st.columns(len(APPROVED_STOCKS), gap="medium")
             for c_col, tkr in zip(card_cols, APPROVED_STOCKS):
-                if tkr in snapshots:
-                    with c_col:
-                        _render_stock_monitor_card(snapshots[tkr], highlighted=False)
+                with c_col:
+                    _render_stock_monitor_card(snapshots[tkr], highlighted=False)
         else:
             if active_stock in snapshots:
                 _render_stock_monitor_card(snapshots[active_stock], highlighted=True)
 
-    # Investor-friendly explanation below main Stop-Loss indicator
     st.markdown(
         """
         <div class="s04-callout">
@@ -1754,6 +2114,8 @@ def render_section_holdings_and_stoploss(context: dict[str, Any], used_paths: se
                 use_container_width=True,
                 hide_index=True,
             )
+        else:
+            st.info("Daily stop-loss log rows were not found in the active dataset.")
 
         if not df_sl.empty and _nested_toggle(
             "View Raw Daily Stop-Loss & Calibration Fields", key="s04_toggle_raw_sl_fields"
@@ -1783,7 +2145,7 @@ def render_section_holdings_and_stoploss(context: dict[str, Any], used_paths: se
     # --------------------------------------------------------------------------
     # D. Concise Portfolio Attribution Table + Collapsed Execution Details
     # --------------------------------------------------------------------------
-    summary_attr_df = _build_concise_attribution_df(df_holdings, snapshots)
+    summary_attr_df = _build_concise_attribution_df(df_holdings, snapshots, holdings_totals)
     if not summary_attr_df.empty:
         st.markdown("**Portfolio Position Attribution Summary**")
         st.dataframe(
@@ -1809,8 +2171,14 @@ def render_section_holdings_and_stoploss(context: dict[str, Any], used_paths: se
             "Detailed share quantities, initial purchase prices, dividends receivable, and remaining cash balance."
         )
         kpis = _pick_key(context, ["kpis", "summary_kpis", "portfolio_kpis", "overview", "summary"], {}) or {}
-        rem_cash = _to_float(
-            _pick_key({**context, **(kpis if isinstance(kpis, dict) else {})}, ["remaining_cash", "Remaining Cash", "cash", "Cash"])
+        rem_cash = (
+            _to_float(
+                _pick_key(
+                    {**context, **(kpis if isinstance(kpis, dict) else {})},
+                    ["remaining_cash", "Remaining Cash", "cash", "Cash", "uninvested_cash"],
+                )
+            )
+            or holdings_totals.get("remaining_cash")
         )
         if rem_cash is not None:
             st.markdown(
@@ -1857,241 +2225,82 @@ def _normalize_ratio_output(raw_res: Any) -> dict[str, Any]:
             merged.update(_normalize_ratio_output(item))
         return merged
     if isinstance(raw_res, pd.DataFrame) and not raw_res.empty:
-        if raw_res.shape[1] >= 2 and raw_res.iloc[:, 0].dtype == object:
-            return {
-                str(r[raw_res.columns[0]]).strip(): r[raw_res.columns[1]]
-                for _, r in raw_res.iterrows()
-                if pd.notna(r[raw_res.columns[0]])
-            }
+        first_col_str = raw_res.iloc[:, 0].astype(str).str.lower()
+        if first_col_str.str.contains("sharpe|alpha|treynor|information").any():
+            val_col = _pick_col(
+                raw_res,
+                ["Monitoring", "26/10", "Actual", "Simulation", "Sim", "Portfolio", "Value"],
+            ) or (raw_res.columns[1] if raw_res.shape[1] >= 2 else None)
+            if val_col:
+                return {
+                    str(r[raw_res.columns[0]]).strip(): r[val_col]
+                    for _, r in raw_res.iterrows()
+                    if pd.notna(r[raw_res.columns[0]])
+                }
+        period_col = _pick_col(raw_res, ["Period", "Window", "Dataset", "Phase"])
+        if period_col:
+            mon_rows = raw_res[
+                raw_res[period_col].astype(str).str.lower().str.contains("monitor|26/10|actual|sim|current", na=False)
+            ]
+            target_row = mon_rows.iloc[0] if not mon_rows.empty else raw_res.iloc[0]
+            return target_row.to_dict()
         return raw_res.iloc[0].to_dict()
     return {}
 
 
+def _locate_sim_returns_df(context: dict[str, Any]) -> pd.DataFrame | None:
+    """Locate `df_sim` (daily returns over 26/10/2026 – 04/12/2026) across dicts, tuples, or context."""
+    for src in (context.get("_ratios_raw"), context.get("_sec04_raw"), context):
+        if isinstance(src, dict) and isinstance(src.get("df_sim"), pd.DataFrame) and not src["df_sim"].empty:
+            return src["df_sim"]
+
+    best_df: pd.DataFrame | None = None
+    best_score = 0
+    for path, df in _all_dataframes(context, include_sim=True):
+        if df.empty:
+            continue
+        path_l = path.lower()
+        cols_l = " ".join(str(c).lower() for c in df.columns)
+        score = 0
+        if "df_sim" in path_l or "sim" in path_l:
+            score += 5
+        if "r_portfolio" in cols_l or "r_vnindex" in cols_l or "r_dhg" in cols_l:
+            score += 4
+        if "portfolio_100" in cols_l or "vnindex" in cols_l:
+            score += 2
+        date_c = _pick_col(df, ["Date", "date", "Trading Date", "Week", "Period"])
+        if date_c:
+            ts = _parse_dates_chronological(df[date_c]).dropna()
+            win_n = int(((ts >= MONITOR_START_TS) & (ts <= MONITOR_END_TS)).sum())
+            if 10 <= win_n <= 45:
+                score += 4
+        if score > best_score:
+            best_score = score
+            best_df = df
+
+    return best_df if best_score >= 4 else None
+
+
 def _compute_monitoring_risk_ratios(context: dict[str, Any]) -> dict[str, Any]:
     """
-    Compute the four risk-adjusted ratios strictly for the actual monitoring period
+    Compute or extract the four risk-adjusted ratios strictly for the actual monitoring period
     (26/10/2026 – 04/12/2026, 28 daily observations) using `df_sim` and `compute_performance_ratios()`.
     """
     ratios_raw = context.get("_ratios_raw")
-    df_sim: pd.DataFrame | None = None
+    sec04_raw = context.get("_sec04_raw")
+    df_sim = _locate_sim_returns_df(context)
     metrics_meta: dict[str, Any] = {}
 
-    if isinstance(ratios_raw, dict):
-        if isinstance(ratios_raw.get("df_sim"), pd.DataFrame):
-            df_sim = ratios_raw["df_sim"]
-        if isinstance(ratios_raw.get("metrics"), dict):
-            metrics_meta = dict(ratios_raw["metrics"])
+    for k, v in context.items():
+        if not k.startswith("_") and not isinstance(v, (pd.DataFrame, list, tuple, dict)):
+            metrics_meta[k] = v
+        elif k == "weights" and isinstance(v, dict):
+            metrics_meta[k] = v
 
-    if df_sim is None and isinstance(context.get("df_sim"), pd.DataFrame):
-        df_sim = context["df_sim"]
-    if not metrics_meta and isinstance(context.get("metrics"), dict):
-        metrics_meta = dict(context["metrics"])
+    for src in (ratios_raw, sec04_raw, context):
+        if isinstance(src, dict) and isinstance(src.get("metrics"), dict):
+            metrics_meta.update(src["metrics"])
 
     result: dict[str, Any] = {}
-    for cand_k in ("ratios_sim", "sim_ratios", "metrics_sim", "sim_metrics"):
-        sub = context.get(cand_k) or metrics_meta.get(cand_k)
-        if isinstance(sub, dict):
-            result.update(sub)
-
-    if df_sim is not None and not df_sim.empty:
-        weights = metrics_meta.get("weights") or APPROVED_WEIGHTS
-        rf = _to_float(_pick_key(metrics_meta, ["rf", "risk_free_rate", "Rf", "RF", "annual_rf"]))
-        ann_factor = _to_float(_pick_key(metrics_meta, ["periods_per_year", "trading_days", "ann_factor"]))
-
-        if hasattr(data_loader, "compute_performance_ratios") and callable(data_loader.compute_performance_ratios):
-            fn = data_loader.compute_performance_ratios
-            sig = inspect.signature(fn)
-            pos_args: list[Any] = []
-            kwargs: dict[str, Any] = {}
-
-            df_assigned = False
-            for idx, (param_name, param) in enumerate(sig.parameters.items()):
-                if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-                    continue
-                p_low = param_name.lower()
-                val_to_pass: Any = inspect.Parameter.empty
-
-                if not df_assigned and (
-                    idx == 0 or any(tok in p_low for tok in ("df", "data", "return", "series", "period"))
-                ):
-                    val_to_pass = df_sim
-                    df_assigned = True
-                elif "metric" in p_low or "meta" in p_low or "param" in p_low or "config" in p_low:
-                    val_to_pass = metrics_meta
-                elif "weight" in p_low or p_low == "w":
-                    val_to_pass = weights
-                elif p_low in {"rf", "r_f", "risk_free_rate", "risk_free", "annual_rf"} and rf is not None:
-                    val_to_pass = rf
-                elif any(tok in p_low for tok in ("trading", "period_per", "periods_per", "ann", "freq")) and ann_factor is not None:
-                    val_to_pass = ann_factor
-                elif param_name in metrics_meta and metrics_meta[param_name] is not None:
-                    val_to_pass = metrics_meta[param_name]
-
-                if val_to_pass is not inspect.Parameter.empty:
-                    if param.kind == inspect.Parameter.POSITIONAL_ONLY:
-                        pos_args.append(val_to_pass)
-                    else:
-                        kwargs[param_name] = val_to_pass
-
-            try:
-                raw_comp = fn(*pos_args, **kwargs)
-                result.update(_normalize_ratio_output(raw_comp))
-            except Exception:
-                pass
-
-        # Fallback calculation strictly from `df_sim` series if needed
-        if _pick_key(result, ["Sharpe Ratio", "sharpe_ratio", "sharpe"]) is None:
-            rf_val = rf if rf is not None else 0.0
-            ann = ann_factor or 252.0
-            p_col = _pick_col(df_sim, ["r_Portfolio", "Portfolio", "Portfolio Return", "port_ret", "rp"])
-            b_col = _pick_col(df_sim, ["r_VNIndex", "VNINDEX", "VN-Index", "Benchmark", "bench_ret", "rm"])
-            if p_col and b_col:
-                valid = pd.DataFrame(
-                    {
-                        "rp": pd.to_numeric(df_sim[p_col], errors="coerce"),
-                        "rb": pd.to_numeric(df_sim[b_col], errors="coerce"),
-                    }
-                ).dropna()
-                if len(valid) >= 2:
-                    rp_s, rb_s = valid["rp"], valid["rb"]
-                    act_s = rp_s - rb_s
-                    mean_p = float(rp_s.mean() * ann)
-                    mean_b = float(rb_s.mean() * ann)
-                    vol_p = float(rp_s.std(ddof=1) * np.sqrt(ann))
-                    vol_b = float(rb_s.std(ddof=1) * np.sqrt(ann))
-                    te = float(act_s.std(ddof=1) * np.sqrt(ann))
-                    var_b = float(rb_s.var(ddof=1))
-                    beta = float(rp_s.cov(rb_s) / var_b) if var_b > ZERO_TOL else np.nan
-                    result.update(
-                        {
-                            "Sharpe Ratio": ((mean_p - rf_val) / vol_p) if vol_p > ZERO_TOL else np.nan,
-                            "Jensen's Alpha": (mean_p - (rf_val + beta * (mean_b - rf_val))) if not np.isnan(beta) else np.nan,
-                            "Information Ratio": ((mean_p - mean_b) / te) if te > ZERO_TOL else np.nan,
-                            "Treynor Ratio": ((mean_p - rf_val) / beta) if (not np.isnan(beta) and abs(beta) > ZERO_TOL) else np.nan,
-                            "Portfolio Beta": beta,
-                            "Annualized Portfolio Volatility": vol_p,
-                            "Benchmark Volatility": vol_b,
-                            "Tracking Error": te,
-                            "Risk-Free Rate": rf_val,
-                            "Observation Count": int(len(valid)),
-                        }
-                    )
-
-        if _pick_key(result, ["Observation Count", "observation_count", "n_obs", "obs_count"]) is None:
-            result["Observation Count"] = int(len(df_sim.dropna(how="all")))
-
-    for k, v in metrics_meta.items():
-        if not isinstance(v, (dict, pd.DataFrame)) and k not in result:
-            result[k] = v
-
-    return result
-
-
-def render_section_risk_ratios(context: dict[str, Any]) -> None:
-    render_section_header(
-        "4. Risk-Adjusted Performance Ratios",
-        "Monitoring Period: 26/10/2026 – 04/12/2026 (28 Daily Return Observations) | Data as of: 04/12/2026",
-    )
-
-    metrics = _compute_monitoring_risk_ratios(context)
-
-    ratio_configs = [
-        ("Sharpe Ratio", ["Sharpe Ratio", "sharpe_ratio", "sharpe"], "{:+.2f}"),
-        ("Jensen's Alpha", ["Jensen's Alpha", "Jensens Alpha", "jensen_alpha", "alpha"], "{:+.2%}"),
-        ("Information Ratio", ["Information Ratio", "information_ratio", "info_ratio", "ir"], "{:+.2f}"),
-        ("Treynor Ratio", ["Treynor Ratio", "treynor_ratio", "treynor"], "{:+.2f}"),
-    ]
-
-    cols = st.columns(4, gap="medium")
-    for col, (display_name, candidates, fmt) in zip(cols, ratio_configs):
-        val = _pick_key(metrics, candidates)
-        meta = RATIO_METADATA[display_name]
-        with col:
-            render_kpi_card(
-                label=display_name,
-                value=val,
-                fmt=fmt,
-                date_tag="26/10 – 04/12/2026",
-                subtitle=meta["short"],
-                tooltip=meta["tooltip"],
-                conditional=True,
-            )
-
-    # Place technical volatility & beta inputs inside a collapsed expander
-    with st.expander("View Risk & Volatility Parameters", expanded=False):
-        st.caption("Underlying risk inputs for the 26/10/2026 – 04/12/2026 monitoring window.")
-        beta_v = _to_float(_pick_key(metrics, ["Portfolio Beta", "portfolio_beta", "beta"]))
-        p_vol = _to_float(_pick_key(metrics, ["Annualized Portfolio Volatility", "Portfolio Volatility", "portfolio_volatility", "vol_p"]))
-        b_vol = _to_float(_pick_key(metrics, ["Benchmark Volatility", "Annualized Benchmark Volatility", "benchmark_volatility", "vol_b"]))
-        te_v = _to_float(_pick_key(metrics, ["Tracking Error", "Annualized Tracking Error", "tracking_error", "te"]))
-        rf_v = _to_float(_pick_key(metrics, ["Risk-Free Rate", "risk_free_rate", "rf"]))
-        obs_v = _to_float(_pick_key(metrics, ["Observation Count", "observation_count", "n_obs", "obs_count"]))
-
-        def _f(v: float | None, fmt_s: str) -> str:
-            return "—" if v is None else fmt_s.format(v)
-
-        st.markdown(
-            f"""
-            <div class="s04-support-strip">
-                <div class="s04-support-item"><span>Portfolio Beta</span><strong>{_f(beta_v, "{:.2f}")}</strong></div>
-                <div class="s04-support-item"><span>Annualized Portfolio Volatility</span><strong>{_f(p_vol, "{:.2%}")}</strong></div>
-                <div class="s04-support-item"><span>Benchmark Volatility</span><strong>{_f(b_vol, "{:.2%}")}</strong></div>
-                <div class="s04-support-item"><span>Tracking Error</span><strong>{_f(te_v, "{:.2%}")}</strong></div>
-                <div class="s04-support-item"><span>Risk-Free Rate</span><strong>{_f(rf_v, "{:.2%}")}</strong></div>
-                <div class="s04-support-item"><span>Observation Count</span><strong>{_f(obs_v, "{:.0f}")}</strong></div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-
-# ==============================================================================
-# 8. MAIN ENTRY POINT CALLED BY app.py
-# ==============================================================================
-def render_page() -> None:
-    inject_section04_styles()
-
-    st.markdown(
-        """
-        <div class="s04-hero">
-            <div class="s04-hero-badge">Group 6 Portfolio Advisory &bull; Section 04</div>
-            <h1>Portfolio Monitoring &amp; Risk-Adjusted Performance</h1>
-            <p class="s04-hero-meta">
-                Actual Monitoring Period: 26/10/2026 – 04/12/2026 &nbsp;|&nbsp;
-                Data as of: 04/12/2026
-            </p>
-            <div class="s04-pill-row">
-                <span class="s04-pill">Initial Capital: VND 5.00 Billion</span>
-                <span class="s04-pill">DHG: 58.7%</span>
-                <span class="s04-pill">BMP: 23.2%</span>
-                <span class="s04-pill">GMD: 18.1%</span>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    try:
-        context = load_section04_context()
-    except Exception as exc:
-        st.error(f"Unable to load Section 04 portfolio datasets: {exc}")
-        st.exception(exc)
-        st.stop()
-
-    used_paths: set[str] = set()
-    raw_perf_df = _locate_performance_df(context, used_paths)
-
-    if not context or (raw_perf_df.empty and not _all_dataframes(context, include_sim=True)):
-        st.error(
-            "Portfolio monitoring datasets were not returned by the data loader. "
-            "Please verify that the session dataset has been loaded."
-        )
-        st.stop()
-
-    render_overview_and_benchmark(context, raw_perf_df)
-    render_section_holdings_and_stoploss(context, used_paths)
-    render_section_risk_ratios(context)
-
-
-if __name__ == "__main__":
-    render_page()
+    for cand_k in ("ratios_sim", "sim_ratios", "metrics_sim", "sim_metrics", "monitoring_ratios", "section04_ratios"):
+        sub =
