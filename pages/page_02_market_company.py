@@ -117,120 +117,66 @@ def _format_overview_kpi_value(val: float, unit: str) -> str:
     return f"{num:,.2f}"
 
 
-def _build_company_overview_card_html(
+def _render_company_overview_card(
     df_ind: pd.DataFrame,
     ticker: str,
     company_name: str,
     accent_color: str,
     is_holding: bool,
     weight_pct: float,
-) -> str:
-    """Build a responsive, non-truncating HTML KPI card for one company."""
+) -> None:
+    """Render one company overview card using Streamlit-native containers and columns."""
     badge_text = (
         f"Portfolio Holding ({weight_pct:.1f}%)" if is_holding else "Industry Peer"
     )
     badge_bg = accent_color if is_holding else "#E2E8F0"
     badge_fg = "#FFFFFF" if is_holding else "#334155"
 
-    tile_html_parts: List[str] = []
-    for spec in OVERVIEW_KPI_SPECS:
-        raw_val = _get_val(df_ind, spec["excel_label"], ticker, "9M/2026")
-        display_val = _format_overview_kpi_value(raw_val, spec["unit"])
-        exact_note = (
-            f"Exact: {raw_val:,.2f}" if pd.notna(raw_val) else "Missing value"
-        )
-        tooltip_attr = html.escape(f"{spec['full_tooltip']} — {exact_note}")
-        label_html = html.escape(spec["short_label"])
-        unit_html = html.escape(spec["unit"])
-        val_html = html.escape(display_val)
-
-        tile_html_parts.append(
-            f"""
-            <div title="{tooltip_attr}" style="
-                background: #F8FAFC;
-                border: 1px solid #E2E8F0;
-                border-radius: 8px;
-                padding: 8px 6px;
-                min-width: 0;
-                display: flex;
-                flex-direction: column;
-                justify-content: space-between;
-            ">
-                <div style="
-                    font-size: 12.5px;
-                    font-weight: 600;
-                    color: #334155;
-                    line-height: 1.25;
-                    min-height: 2.5em;
-                    white-space: normal;
-                    overflow-wrap: break-word;
-                    word-break: normal;
-                ">{label_html}</div>
-                <div style="
-                    font-size: clamp(18px, 1.3vw, 22px);
-                    font-weight: 700;
-                    color: #0F172A;
-                    line-height: 1.2;
-                    margin: 4px 0 2px 0;
-                    white-space: nowrap;
-                    overflow: visible;
-                    text-overflow: clip;
-                    font-variant-numeric: tabular-nums;
-                ">{val_html}</div>
-                <div style="
-                    font-size: 11px;
-                    font-weight: 500;
-                    color: #64748B;
-                    line-height: 1.1;
-                ">{unit_html}</div>
-            </div>
-            """
-        )
-
-    tiles_joined = "".join(tile_html_parts)
     safe_ticker = html.escape(ticker)
     safe_name = html.escape(company_name)
     safe_badge = html.escape(badge_text)
 
-    return f"""
-    <div style="
-        border: 1px solid #CBD5E1;
-        border-top: 4px solid {accent_color};
-        border-radius: 10px;
-        padding: 14px 14px 12px 14px;
-        background-color: #FFFFFF;
-        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-        height: 100%;
-    ">
-        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
-            <span style="font-size:21px; font-weight:800; color:{accent_color}; letter-spacing:0.2px;">
-                {safe_ticker}
-            </span>
-            <span style="
-                background-color:{badge_bg};
-                color:{badge_fg};
-                padding:3px 9px;
-                border-radius:12px;
-                font-size:11px;
-                font-weight:600;
-                white-space:nowrap;
-            ">{safe_badge}</span>
-        </div>
-        <div style="font-size:13px; font-weight:500; color:#475569; margin-top:2px;">
-            {safe_name}
-        </div>
-        <div style="font-size:11px; color:#64748B; margin:4px 0 10px 0;">
-            Reporting Period: <b>9M/2026 (Q1–Q3 Cumulative)</b>
-        </div>
-        <div style="
-            display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 8px 6px;
-        ">
-            {tiles_joined}
-        </div>
-    </div>
-    """
+    with st.container(border=True):
+        header_html = (
+            f'<div style="border-top:4px solid {accent_color};margin:-16px -16px 10px -16px;'
+            f'padding:12px 14px 0 14px;border-radius:8px 8px 0 0;">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">'
+            f'<span style="font-size:20px;font-weight:800;color:{accent_color};letter-spacing:0.2px;">{safe_ticker}</span>'
+            f'<span style="background-color:{badge_bg};color:{badge_fg};padding:2px 8px;border-radius:12px;'
+            f'font-size:11px;font-weight:600;white-space:nowrap;">{safe_badge}</span>'
+            f'</div>'
+            f'<div style="font-size:13px;font-weight:500;color:#475569;margin-top:2px;">{safe_name}</div>'
+            f'<div style="font-size:11px;color:#64748B;margin:3px 0 2px 0;">'
+            f'Reporting Period: <b>9M/2026 (Q1–Q3 Cumulative)</b></div>'
+            f'</div>'
+        )
+        st.markdown(header_html, unsafe_allow_html=True)
+
+        for row_specs in (OVERVIEW_KPI_SPECS[:3], OVERVIEW_KPI_SPECS[3:]):
+            kpi_cols = st.columns(3, gap="small")
+            for col_idx, spec in enumerate(row_specs):
+                raw_val = _get_val(df_ind, spec["excel_label"], ticker, "9M/2026")
+                display_val = _format_overview_kpi_value(raw_val, spec["unit"])
+                exact_note = (
+                    f"Exact: {raw_val:,.2f}" if pd.notna(raw_val) else "Missing value"
+                )
+                tooltip_attr = html.escape(f"{spec['full_tooltip']} — {exact_note}")
+                label_html = html.escape(spec["short_label"])
+                unit_html = html.escape(spec["unit"])
+                val_html = html.escape(display_val)
+
+                tile_html = (
+                    f'<div title="{tooltip_attr}" style="background:#F8FAFC;border:1px solid #E2E8F0;'
+                    f'border-radius:8px;padding:7px 6px;margin-bottom:4px;">'
+                    f'<div style="font-size:12px;font-weight:600;color:#334155;line-height:1.2;'
+                    f'min-height:2.4em;">{label_html}</div>'
+                    f'<div style="font-size:19px;font-weight:700;color:#0F172A;line-height:1.2;'
+                    f'margin:3px 0 1px 0;white-space:nowrap;font-variant-numeric:tabular-nums;">{val_html}</div>'
+                    f'<div style="font-size:11px;font-weight:500;color:#64748B;line-height:1.1;">{unit_html}</div>'
+                    f'</div>'
+                )
+                with kpi_cols[col_idx]:
+                    st.markdown(tile_html, unsafe_allow_html=True)
 
 
 def _prepare_profitability_trend_df(
@@ -587,7 +533,7 @@ def render_page() -> None:
         with card_cols[idx]:
             is_holding = ticker == holding_ticker
             weight_pct = APPROVED_WEIGHTS.get(ticker, 0.0) * 100.0
-            card_html = _build_company_overview_card_html(
+            _render_company_overview_card(
                 df_ind=df_ind,
                 ticker=ticker,
                 company_name=company_names[ticker],
@@ -595,7 +541,6 @@ def render_page() -> None:
                 is_holding=is_holding,
                 weight_pct=weight_pct,
             )
-            st.markdown(card_html, unsafe_allow_html=True)
 
     st.divider()
 
