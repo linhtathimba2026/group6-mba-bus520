@@ -18,7 +18,6 @@ from data_loader import (
     INDUSTRY_COMPANIES,
     INDUSTRY_METRIC_CATALOG,
     INDUSTRY_REPORTING_PERIODS,
-    format_industry_metric_value,
     load_industry_comparison,
 )
 
@@ -86,6 +85,22 @@ def _get_val(df_ind: pd.DataFrame, metric: str, ticker: str, period: str) -> flo
         return np.nan
     val = sub.iloc[0][period]
     return float(val) if pd.notna(val) else np.nan
+
+
+def _fmt_metric_val(val: Any, unit: str, pct_decimals: int = 1) -> str:
+    """Format an Excel metric value cleanly according to its unit without altering raw data."""
+    if val is None or pd.isna(val):
+        return "N/A"
+    num = float(val)
+    if unit == "VND bn":
+        return f"{num:,.0f}" if abs(num - round(num)) < 1e-6 else f"{num:,.1f}"
+    if unit == "%":
+        return f"{num:,.{pct_decimals}f}%"
+    if unit == "x":
+        return f"{num:,.2f}x"
+    if unit == "VND":
+        return f"{num:,.0f}" if abs(num - round(num)) < 1e-4 else f"{num:,.2f}"
+    return f"{num:,.2f}"
 
 
 def _format_overview_kpi_value(val: float, unit: str) -> str:
@@ -269,7 +284,7 @@ def _make_period_bar_chart(
     ordered_tickers = [str(t) for t in tickers]
     vals = [_get_val(df_ind, metric_label, t, period) for t in ordered_tickers]
     y_clean = [float(v) if pd.notna(v) else None for v in vals]
-    text_labels = [format_industry_metric_value(v, unit, pct_decimals=1) for v in vals]
+    text_labels = [_fmt_metric_val(v, unit, pct_decimals=1) for v in vals]
 
     fig = go.Figure(
         data=[
@@ -397,7 +412,7 @@ def _build_formatted_slice_table(
         row_dict: Dict[str, Any] = {"Indicator": m, "Unit": unit}
         for t in tickers:
             val = _get_val(df_ind, m, t, period)
-            row_dict[t] = format_industry_metric_value(val, unit, pct_decimals=1)
+            row_dict[t] = _fmt_metric_val(val, unit, pct_decimals=1)
         rows.append(row_dict)
     return pd.DataFrame(rows)
 
@@ -665,7 +680,7 @@ def render_page() -> None:
         for t in tickers:
             r_obj: Dict[str, Any] = {"Profitability Ratio": m_name, "Company": t}
             for p in PERIOD_CATEGORIES:
-                r_obj[p] = format_industry_metric_value(
+                r_obj[p] = _fmt_metric_val(
                     _get_val(df_ind, m_name, t, p), "%", pct_decimals=1
                 )
             prof_table_rows.append(r_obj)
@@ -924,7 +939,7 @@ def render_page() -> None:
             "_winner": winner_ticker,
         }
         for t in tickers:
-            d_row[t] = format_industry_metric_value(num_vals[t], unit, pct_decimals=1)
+            d_row[t] = _fmt_metric_val(num_vals[t], unit, pct_decimals=1)
             r_row[t] = num_vals[t]
 
         disp_rows.append(d_row)
