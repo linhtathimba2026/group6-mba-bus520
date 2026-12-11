@@ -3,6 +3,7 @@
 All Excel source files are opened strictly read-only and cached via @st.cache_data.
 Portfolio calculations enforce the workbook's approved allocation
 (DHG 58.7%, BMP 23.2%, GMD 18.1%) without modifying any source workbook.
+Section 04 live monitoring is strictly bounded to 26 October 2026 - 04 December 2026.
 """
 
 from pathlib import Path
@@ -31,6 +32,10 @@ TRADING_DAYS_PER_YEAR = getattr(_pc, "TRADING_DAYS_PER_YEAR", 252)
 STOP_LOSS_THRESHOLDS = getattr(
     _pc, "STOP_LOSS_THRESHOLDS", {"DHG": -0.10, "BMP": -0.10, "GMD": -0.15}
 )
+
+# Strict Section 04 portfolio monitoring window (26/10/2026 - 04/12/2026)
+MONITORING_START_DATE = pd.Timestamp("2026-10-26")
+MONITORING_END_DATE = pd.Timestamp("2026-12-04")
 
 INDUSTRY_REPORTING_PERIODS: List[str] = [
     "2021",
@@ -225,12 +230,14 @@ WORKBOOK_STEP31_CANDIDATES: List[str] = [
 ]
 
 WORKBOOK_44B_CANDIDATES: List[str] = [
+    "4.4B CHÂU ĐÃ LÀM LẠI(1).xlsx",
     "4.4B CHÂU ĐÃ LÀM LẠI.xlsx",
     "4.4B CHÂU GỘP SHEET.xlsx",
     "4.4B - 4 RATIOS (CHÂU).xlsx",
 ]
 
 WORKBOOK_LINH_CANDIDATES: List[str] = [
+    "LINH - STEP 4 UPDATE (3).xlsx",
     "LINH - STEP 4 UPDATE (2).xlsx",
     "LINH - STEP 4 UPDATE .xlsx",
     "LINH - STEP 4 UPDATE.xlsx",
@@ -278,17 +285,76 @@ def _resolve_workbook(candidates: List[str]) -> Path:
     )
 
 
+def _read_sheet_rows(ws: Any) -> List[Tuple[Any, ...]]:
+    """Materialize all rows from a read-only or standard worksheet into a 0-based list."""
+    return list(ws.iter_rows(values_only=True))
+
+
+def _cell_val(rows: List[Tuple[Any, ...]], r_1based: int, c_1based: int) -> Any:
+    """Safely read a 1-based (row, col) value from a materialized sheet row list."""
+    if r_1based < 1 or r_1based > len(rows):
+        return None
+    row = rows[r_1based - 1]
+    if c_1based < 1 or c_1based > len(row):
+        return None
+    return row[c_1based - 1]
+
+
+def _parse_excel_date(raw_val: Any, dayfirst: bool = True) -> pd.Timestamp:
+    """Safely parse Excel serial/datetime or Vietnamese dd/mm/yyyy date strings."""
+    if raw_val is None or (isinstance(raw_val, float) and np.isnan(raw_val)):
+        return pd.NaT
+    if isinstance(raw_val, (pd.Timestamp, np.datetime64)):
+        ts = pd.to_datetime(raw_val, errors="coerce")
+        return ts.normalize() if pd.notna(ts) else pd.NaT
+    if hasattr(raw_val, "year") and hasattr(raw_val, "month") and hasattr(raw_val, "day"):
+        ts = pd.to_datetime(raw_val, errors="coerce")
+        return ts.normalize() if pd.notna(ts) else pd.NaT
+    if isinstance(raw_val, str):
+        s = raw_val.strip()
+        if not s:
+            return pd.NaT
+        # ISO yyyy-mm-dd should not use dayfirst=True
+        use_dayfirst = dayfirst and not bool(re.match(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}", s))
+        ts = pd.to_datetime(s, dayfirst=use_dayfirst, errors="coerce")
+        return ts.normalize() if pd.notna(ts) else pd.NaT
+    ts = pd.to_datetime(raw_val, errors="coerce")
+    return ts.normalize() if pd.notna(ts) else pd.NaT
+
+
 def _find_row_containing(
     ws: Any, target_text: str, col_idx: int = 1, max_scan: int = 100
 ) -> int:
     """Dynamically locate the 1-based row index containing target_text in col_idx."""
     target_low = target_text.strip().lower()
+    if isinstance(ws, list):
+        for r in range(1, min(len(ws), max_scan) + 1):
+            val = _cell_val(ws, r, col_idx)
+            if val is not None and target_low in str(val).strip().lower():
+                return r
+        raise ValueError(
+            f"Could not locate '{target_text}' in column {col_idx}."
+        )
     for r in range(1, min(ws.max_row, max_scan) + 1):
         val = ws.cell(r, col_idx).value
         if val is not None and target_low in str(val).strip().lower():
             return r
     raise ValueError(
         f"Could not locate '{target_text}' in column {col_idx} of '{ws.title}'."
+    )
+
+
+def _require_sheet(wb: openpyxl.Workbook, sheet_name: str, workbook_name: str) -> Any:
+    """Return worksheet by exact or case-insensitive name, raising clear error if missing."""
+    if sheet_name in wb.sheetnames:
+        return wb[sheet_name]
+    norm_target = unicodedata.normalize("NFC", sheet_name).strip().lower()
+    for actual in wb.sheetnames:
+        if unicodedata.normalize("NFC", actual).strip().lower() == norm_target:
+            return wb[actual]
+    raise ValueError(
+        f"Required worksheet '{sheet_name}' not found in workbook '{workbook_name}'. "
+        f"Available sheets: {wb.sheetnames}"
     )
 
 
@@ -589,16 +655,25 @@ def load_industry_comparison() -> Dict[str, Any]:
 
 @st.cache_data(show_spinner=False)
 def load_44b_ratios_and_periods() -> Dict[str, Any]:
-    """Load 4.4B CHÂU ĐÃ LÀM LẠI.xlsx (sheet '4.4B') and compute exact workbook ratios."""
+    """Load 4.4B CHÂU ĐÃ LÀM LẠI(1).xlsx (sheet '4.4B') and compute exact workbook ratios."""
     path = _resolve_workbook(WORKBOOK_44B_CANDIDATES)
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=False)
-    sheet_name = "4.4B" if "4.4B" in wb.sheetnames else wb.sheetnames[0]
-    ws = wb[sheet_name]
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    try:
+        ws = _require_sheet(wb, "4.4B", path.name)
+        sheet_name = ws.title
+        rows = _read_sheet_rows(ws)
+    finally:
+        wb.close()
+
+    if not rows:
+        raise ValueError(
+            f"Worksheet '{sheet_name}' in '{path.name}' is empty."
+        )
 
     input_map: Dict[str, float] = {}
     for r in range(15, 25):
-        lbl = ws.cell(r, 1).value
-        val = ws.cell(r, 2).value
+        lbl = _cell_val(rows, r, 1)
+        val = _cell_val(rows, r, 2)
         if lbl is not None and isinstance(val, (int, float)):
             input_map[str(lbl).strip().lower()] = float(val)
 
@@ -613,25 +688,35 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
             "weight – gmd", input_map.get("weight - gmd", APPROVED_WEIGHTS["GMD"])
         ),
     }
-    rf_annual = input_map.get("risk-free rate rf (annual)", 0.055)
-    trading_days = int(round(input_map.get("trading days per year (n)", 252)))
-
-    sim_banner_row = _find_row_containing(ws, "SIMULATION PERIOD", col_idx=1, max_scan=40)
-    sim_header_row = sim_banner_row + 1
-    pre_banner_row = _find_row_containing(
-        ws, "PRE-INVESTMENT PERIOD", col_idx=1, max_scan=90
+    rf_annual = input_map.get("risk-free rate rf (annual)", RISK_FREE_RATE_ANNUAL)
+    trading_days = int(
+        round(input_map.get("trading days per year (n)", TRADING_DAYS_PER_YEAR))
     )
+
+    try:
+        sim_banner_row = _find_row_containing(
+            rows, "SIMULATION PERIOD", col_idx=1, max_scan=40
+        )
+        pre_banner_row = _find_row_containing(
+            rows, "PRE-INVESTMENT PERIOD", col_idx=1, max_scan=100
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid structure in '{path.name}' (sheet '{sheet_name}'): {exc}"
+        ) from exc
+
+    sim_header_row = sim_banner_row + 1
     pre_header_row = pre_banner_row + 1
 
     def _extract_block(start_row: int, end_row: int) -> pd.DataFrame:
         records: List[Dict[str, Any]] = []
         for r in range(start_row, end_row + 1):
-            dt_val = pd.to_datetime(ws.cell(r, 1).value, errors="coerce")
-            vn_val = ws.cell(r, 2).value
-            dhg_val = ws.cell(r, 3).value
-            bmp_val = ws.cell(r, 4).value
-            gmd_val = ws.cell(r, 5).value
-            if pd.isna(dt_val) or vn_val is None or dhg_val is None:
+            dt_val = _parse_excel_date(_cell_val(rows, r, 1))
+            vn_val = _cell_val(rows, r, 2)
+            dhg_val = _cell_val(rows, r, 3)
+            bmp_val = _cell_val(rows, r, 4)
+            gmd_val = _cell_val(rows, r, 5)
+            if pd.isna(dt_val) or vn_val is None or dhg_val is None or bmp_val is None or gmd_val is None:
                 continue
             records.append(
                 {
@@ -640,15 +725,28 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
                     "DHG": float(dhg_val),
                     "BMP": float(bmp_val),
                     "GMD": float(gmd_val),
-                    "r_VNIndex_xl": pd.to_numeric(ws.cell(r, 6).value, errors="coerce"),
-                    "r_DHG_xl": pd.to_numeric(ws.cell(r, 7).value, errors="coerce"),
-                    "r_BMP_xl": pd.to_numeric(ws.cell(r, 8).value, errors="coerce"),
-                    "r_GMD_xl": pd.to_numeric(ws.cell(r, 9).value, errors="coerce"),
-                    "r_Portfolio_xl": pd.to_numeric(ws.cell(r, 10).value, errors="coerce"),
-                    "Active_Return_xl": pd.to_numeric(ws.cell(r, 11).value, errors="coerce"),
+                    "r_VNIndex_xl": pd.to_numeric(_cell_val(rows, r, 6), errors="coerce"),
+                    "r_DHG_xl": pd.to_numeric(_cell_val(rows, r, 7), errors="coerce"),
+                    "r_BMP_xl": pd.to_numeric(_cell_val(rows, r, 8), errors="coerce"),
+                    "r_GMD_xl": pd.to_numeric(_cell_val(rows, r, 9), errors="coerce"),
+                    "r_Portfolio_xl": pd.to_numeric(_cell_val(rows, r, 10), errors="coerce"),
+                    "Active_Return_xl": pd.to_numeric(_cell_val(rows, r, 11), errors="coerce"),
                 }
             )
-        df_blk = pd.DataFrame(records).sort_values("Date").reset_index(drop=True)
+        if not records:
+            return pd.DataFrame(
+                columns=[
+                    "Date", "VN-Index", "DHG", "BMP", "GMD",
+                    "r_VNIndex", "r_DHG", "r_BMP", "r_GMD",
+                    "r_Portfolio", "Active_Return", "Portfolio_100", "VNIndex_100",
+                ]
+            )
+        df_blk = (
+            pd.DataFrame(records)
+            .sort_values("Date")
+            .drop_duplicates(subset=["Date"], keep="first")
+            .reset_index(drop=True)
+        )
         df_blk["r_VNIndex"] = df_blk["VN-Index"].pct_change()
         for t in TICKERS:
             df_blk[f"r_{t}"] = df_blk[t].pct_change()
@@ -658,32 +756,58 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
         df_blk["VNIndex_100"] = 100.0 * (1.0 + df_blk["r_VNIndex"].fillna(0.0)).cumprod()
         return df_blk
 
-    df_sim = _extract_block(sim_header_row + 1, pre_banner_row - 1)
-    df_pre = _extract_block(pre_header_row + 1, ws.max_row)
+    df_sim_raw = _extract_block(sim_header_row + 1, pre_banner_row - 1)
+    # Strictly filter monitoring/simulation period to 26/10/2026 - 04/12/2026
+    df_sim = (
+        df_sim_raw[
+            (df_sim_raw["Date"] >= MONITORING_START_DATE)
+            & (df_sim_raw["Date"] <= MONITORING_END_DATE)
+        ]
+        .sort_values("Date")
+        .reset_index(drop=True)
+    )
+    if df_sim.empty:
+        raise ValueError(
+            f"No monitoring observations found between {MONITORING_START_DATE.strftime('%d/%m/%Y')} "
+            f"and {MONITORING_END_DATE.strftime('%d/%m/%Y')} in '{path.name}' (sheet '{sheet_name}')."
+        )
+    # Recompute returns cleanly on the filtered monitoring slice
+    df_sim["r_VNIndex"] = df_sim["VN-Index"].pct_change()
+    for t in TICKERS:
+        df_sim[f"r_{t}"] = df_sim[t].pct_change()
+    df_sim["r_Portfolio"] = sum(weights[t] * df_sim[f"r_{t}"] for t in TICKERS)
+    df_sim["Active_Return"] = df_sim["r_Portfolio"] - df_sim["r_VNIndex"]
+    df_sim["Portfolio_100"] = 100.0 * (1.0 + df_sim["r_Portfolio"].fillna(0.0)).cumprod()
+    df_sim["VNIndex_100"] = 100.0 * (1.0 + df_sim["r_VNIndex"].fillna(0.0)).cumprod()
+
+    df_pre = _extract_block(pre_header_row + 1, len(rows))
+    if df_pre.empty:
+        raise ValueError(
+            f"Pre-investment reference block is empty in '{path.name}' (sheet '{sheet_name}')."
+        )
 
     xl_cached = {
-        "sim_obs": ws["H5"].value,
-        "pre_obs": ws["H6"].value,
-        "avg_daily_rp": ws["H8"].value,
-        "avg_daily_rm": ws["I8"].value,
-        "ann_rp": ws["H9"].value,
-        "ann_rm": ws["I9"].value,
-        "daily_vol_p": ws["H11"].value,
-        "daily_vol_m": ws["I11"].value,
-        "ann_vol_p": ws["H12"].value,
-        "ann_vol_m": ws["I12"].value,
-        "beta_p": ws["H13"].value,
-        "beta_p_pre": ws["H14"].value,
-        "daily_te": ws["H15"].value,
-        "ann_te": ws["H16"].value,
-        "sharpe_p": ws["H18"].value,
-        "sharpe_m": ws["I18"].value,
-        "treynor_p": ws["H19"].value,
-        "treynor_m": ws["I19"].value,
-        "jensens_alpha": ws["H20"].value,
-        "info_ratio": ws["H21"].value,
+        "sim_obs": _cell_val(rows, 5, 8),
+        "pre_obs": _cell_val(rows, 6, 8),
+        "avg_daily_rp": _cell_val(rows, 8, 8),
+        "avg_daily_rm": _cell_val(rows, 8, 9),
+        "ann_rp": _cell_val(rows, 9, 8),
+        "ann_rm": _cell_val(rows, 9, 9),
+        "daily_vol_p": _cell_val(rows, 11, 8),
+        "daily_vol_m": _cell_val(rows, 11, 9),
+        "ann_vol_p": _cell_val(rows, 12, 8),
+        "ann_vol_m": _cell_val(rows, 12, 9),
+        "beta_p": _cell_val(rows, 13, 8),
+        "beta_p_pre": _cell_val(rows, 14, 8),
+        "daily_te": _cell_val(rows, 15, 8),
+        "ann_te": _cell_val(rows, 16, 8),
+        "sharpe_p": _cell_val(rows, 18, 8),
+        "sharpe_m": _cell_val(rows, 18, 9),
+        "treynor_p": _cell_val(rows, 19, 8),
+        "treynor_m": _cell_val(rows, 19, 9),
+        "jensens_alpha": _cell_val(rows, 20, 8),
+        "info_ratio": _cell_val(rows, 21, 8),
     }
-    wb.close()
 
     sim_valid = df_sim.dropna(subset=["r_Portfolio", "r_VNIndex"]).copy()
     pre_valid = df_pre.dropna(subset=["r_Portfolio", "r_VNIndex"]).copy()
@@ -775,7 +899,7 @@ def load_44b_ratios_and_periods() -> Dict[str, Any]:
 
 @st.cache_data(show_spinner=False)
 def load_five_year_history() -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Load 5-year pre-investment daily prices & returns for Sections 01 & 04."""
+    """Load 5-year pre-investment daily prices & returns for Sections 01 & 04 reference."""
     bundle = load_44b_ratios_and_periods()
     df_pre = bundle["df_pre"].copy()
     for t in TICKERS:
@@ -790,7 +914,9 @@ def load_five_year_history() -> Tuple[pd.DataFrame, Dict[str, Any]]:
     return df_pre, meta
 
 
-def compute_performance_ratios(df_slice: pd.DataFrame) -> Dict[str, float]:
+def compute_performance_ratios(
+    df_slice: pd.DataFrame, beta_pre: Optional[float] = None
+) -> Dict[str, float]:
     """Compute standardized annualized return, risk, and 4 performance ratios on any slice."""
     valid = df_slice.dropna(subset=["r_Portfolio", "r_VNIndex"]).copy()
     n_obs = len(valid)
@@ -815,6 +941,7 @@ def compute_performance_ratios(df_slice: pd.DataFrame) -> Dict[str, float]:
     cov_pm = float(np.cov(rp, rm, ddof=1)[0, 1])
     var_m = float(np.var(rm, ddof=1))
     beta_p = cov_pm / var_m if var_m > 0 else np.nan
+    alpha_beta = float(beta_pre) if beta_pre is not None else beta_p
 
     daily_te = float(np.std(active, ddof=1))
     ann_te = daily_te * np.sqrt(TRADING_DAYS_PER_YEAR)
@@ -824,7 +951,7 @@ def compute_performance_ratios(df_slice: pd.DataFrame) -> Dict[str, float]:
     treynor_p = (ann_rp - RISK_FREE_RATE_ANNUAL) / beta_p if beta_p != 0 else np.nan
     treynor_m = ann_rm - RISK_FREE_RATE_ANNUAL
     jensens_alpha = ann_rp - (
-        RISK_FREE_RATE_ANNUAL + beta_p * (ann_rm - RISK_FREE_RATE_ANNUAL)
+        RISK_FREE_RATE_ANNUAL + alpha_beta * (ann_rm - RISK_FREE_RATE_ANNUAL)
     )
     info_ratio = (ann_rp - ann_rm) / ann_te if ann_te > 0 else np.nan
 
@@ -837,6 +964,7 @@ def compute_performance_ratios(df_slice: pd.DataFrame) -> Dict[str, float]:
         "ann_vol_p": ann_vol_p,
         "ann_vol_m": ann_vol_m,
         "beta_p": beta_p,
+        "beta_p_pre": alpha_beta,
         "ann_te": ann_te,
         "sharpe_p": sharpe_p,
         "sharpe_m": sharpe_m,
@@ -849,61 +977,138 @@ def compute_performance_ratios(df_slice: pd.DataFrame) -> Dict[str, float]:
 
 @st.cache_data(show_spinner=False)
 def load_monitoring_and_scenarios() -> Dict[str, Any]:
-    """Load live portfolio monitoring, stop-loss calibration, benchmark, and scenario sheets."""
+    """Load live portfolio monitoring (26/10/2026 - 04/12/2026), stop-loss calibration,
+    benchmark comparison, reference price sheets, and 2026-2031 scenario projections.
+    """
     path = _resolve_workbook(WORKBOOK_LINH_CANDIDATES)
-    wb = openpyxl.load_workbook(path, data_only=True, read_only=False)
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    try:
+        ws_42 = _require_sheet(wb, "4.2-4.3", path.name)
+        ws_bm = _require_sheet(wb, "4.4 Benchmark", path.name)
+        ws_s1 = _require_sheet(wb, "Sheet1", path.name)
+        ws_sc = _require_sheet(wb, "Scenerio Analysis", path.name)
+        ws_lsg = wb["LichSuGia"] if "LichSuGia" in wb.sheetnames else None
 
-    ws_42 = wb["4.2-4.3"]
+        rows_42 = _read_sheet_rows(ws_42)
+        rows_bm = _read_sheet_rows(ws_bm)
+        rows_s1 = _read_sheet_rows(ws_s1)
+        rows_sc = _read_sheet_rows(ws_sc)
+        rows_lsg = _read_sheet_rows(ws_lsg) if ws_lsg is not None else []
+    finally:
+        wb.close()
+
+    # 1. Dynamically locate Portfolio Weights & Stop-Loss Calibration headings in '4.2-4.3'
+    try:
+        weight_banner_row = _find_row_containing(
+            rows_42, "PORTFOLIO WEIGHT", col_idx=1, max_scan=80
+        )
+    except ValueError:
+        weight_banner_row = 33
+
+    weight_val_row = weight_banner_row + 2
+    weights = {
+        "DHG": float(
+            pd.to_numeric(_cell_val(rows_42, weight_val_row, 1), errors="coerce")
+            or APPROVED_WEIGHTS["DHG"]
+        ),
+        "BMP": float(
+            pd.to_numeric(_cell_val(rows_42, weight_val_row, 2), errors="coerce")
+            or APPROVED_WEIGHTS["BMP"]
+        ),
+        "GMD": float(
+            pd.to_numeric(_cell_val(rows_42, weight_val_row, 3), errors="coerce")
+            or APPROVED_WEIGHTS["GMD"]
+        ),
+    }
+
+    try:
+        calib_title_row = _find_row_containing(
+            rows_42, "STOP-LOSS CALIBRATION", col_idx=1, max_scan=80
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"Could not locate Stop-Loss Calibration section in '{path.name}' (sheet '4.2-4.3')."
+        ) from exc
+
+    # 2. Parse daily monitoring records in '4.2-4.3' (rows above PORTFOLIO WEIGHT)
+    daily_scan_end = min(len(rows_42), weight_banner_row - 1)
     daily_records: List[Dict[str, Any]] = []
-    for r in range(2, ws_42.max_row + 1):
-        dt_val = pd.to_datetime(ws_42.cell(r, 1).value, errors="coerce")
-        dhg_px = ws_42.cell(r, 2).value
-        bmp_px = ws_42.cell(r, 3).value
-        gmd_px = ws_42.cell(r, 4).value
-        if pd.isna(dt_val) or not isinstance(dhg_px, (int, float)):
-            break
+    for r in range(2, daily_scan_end + 1):
+        dt_val = _parse_excel_date(_cell_val(rows_42, r, 1))
+        dhg_px = pd.to_numeric(_cell_val(rows_42, r, 2), errors="coerce")
+        bmp_px = pd.to_numeric(_cell_val(rows_42, r, 3), errors="coerce")
+        gmd_px = pd.to_numeric(_cell_val(rows_42, r, 4), errors="coerce")
+        if pd.isna(dt_val) or pd.isna(dhg_px) or pd.isna(bmp_px) or pd.isna(gmd_px):
+            continue
         daily_records.append(
             {
                 "DATE": dt_val,
                 "DHG": float(dhg_px),
                 "BMP": float(bmp_px),
                 "GMD": float(gmd_px),
-                "daily return DHG": pd.to_numeric(ws_42.cell(r, 5).value, errors="coerce"),
-                "daily return BMP": pd.to_numeric(ws_42.cell(r, 6).value, errors="coerce"),
-                "daily return GMD": pd.to_numeric(ws_42.cell(r, 7).value, errors="coerce"),
-                "DHG % Change": pd.to_numeric(ws_42.cell(r, 8).value, errors="coerce"),
-                "DHG Stop-Loss (>10%)": ws_42.cell(r, 9).value,
-                "BMP % Change": pd.to_numeric(ws_42.cell(r, 10).value, errors="coerce"),
-                "BMP Stop-Loss (>10%)": ws_42.cell(r, 11).value,
-                "GMD % Change": pd.to_numeric(ws_42.cell(r, 12).value, errors="coerce"),
-                "GMD Stop-Loss (>15%)": ws_42.cell(r, 13).value,
+                "daily return DHG": pd.to_numeric(_cell_val(rows_42, r, 5), errors="coerce"),
+                "daily return BMP": pd.to_numeric(_cell_val(rows_42, r, 6), errors="coerce"),
+                "daily return GMD": pd.to_numeric(_cell_val(rows_42, r, 7), errors="coerce"),
+                "DHG % Change": pd.to_numeric(_cell_val(rows_42, r, 8), errors="coerce"),
+                "DHG Stop-Loss (>10%)": _cell_val(rows_42, r, 9),
+                "BMP % Change": pd.to_numeric(_cell_val(rows_42, r, 10), errors="coerce"),
+                "BMP Stop-Loss (>10%)": _cell_val(rows_42, r, 11),
+                "GMD % Change": pd.to_numeric(_cell_val(rows_42, r, 12), errors="coerce"),
+                "GMD Stop-Loss (>15%)": _cell_val(rows_42, r, 13),
             }
         )
-    df_stop = pd.DataFrame(daily_records).sort_values("DATE").reset_index(drop=True)
 
-    weights = {
-        "DHG": float(ws_42["A35"].value or APPROVED_WEIGHTS["DHG"]),
-        "BMP": float(ws_42["B35"].value or APPROVED_WEIGHTS["BMP"]),
-        "GMD": float(ws_42["C35"].value or APPROVED_WEIGHTS["GMD"]),
-    }
+    if not daily_records:
+        raise ValueError(
+            f"No valid daily monitoring rows parsed from '{path.name}' (sheet '4.2-4.3')."
+        )
 
+    df_stop_all = (
+        pd.DataFrame(daily_records)
+        .sort_values("DATE")
+        .drop_duplicates(subset=["DATE"], keep="first")
+        .reset_index(drop=True)
+    )
+    # Strictly filter Section 04 monitoring data to 26/10/2026 - 04/12/2026
+    df_stop = (
+        df_stop_all[
+            (df_stop_all["DATE"] >= MONITORING_START_DATE)
+            & (df_stop_all["DATE"] <= MONITORING_END_DATE)
+        ]
+        .sort_values("DATE")
+        .reset_index(drop=True)
+    )
+    if df_stop.empty:
+        raise ValueError(
+            f"No monitoring rows found in '{path.name}' (sheet '4.2-4.3') within "
+            f"{MONITORING_START_DATE.strftime('%d/%m/%Y')} - {MONITORING_END_DATE.strftime('%d/%m/%Y')}."
+        )
+
+    # 3. Parse Execution / Lot Allocation Table (Cols O:U, Rows 2..6)
     exec_records: List[Dict[str, Any]] = []
-    for r in range(2, 7):
-        stk = ws_42.cell(r, 15).value
+    for r in range(2, min(len(rows_42), 10) + 1):
+        stk = _cell_val(rows_42, r, 15)
         if stk is None:
+            if exec_records:
+                break
             continue
         exec_records.append(
             {
                 "Stock": str(stk).strip(),
-                "Weight": pd.to_numeric(ws_42.cell(r, 16).value, errors="coerce"),
-                "Capital": pd.to_numeric(ws_42.cell(r, 17).value, errors="coerce"),
-                "Price on 26/10": pd.to_numeric(ws_42.cell(r, 18).value, errors="coerce"),
-                "Quantity": pd.to_numeric(ws_42.cell(r, 19).value, errors="coerce"),
-                "Value": pd.to_numeric(ws_42.cell(r, 20).value, errors="coerce"),
-                "Actual Weight": pd.to_numeric(ws_42.cell(r, 21).value, errors="coerce"),
+                "Weight": pd.to_numeric(_cell_val(rows_42, r, 16), errors="coerce"),
+                "Capital": pd.to_numeric(_cell_val(rows_42, r, 17), errors="coerce"),
+                "Price on 26/10": pd.to_numeric(_cell_val(rows_42, r, 18), errors="coerce"),
+                "Quantity": pd.to_numeric(_cell_val(rows_42, r, 19), errors="coerce"),
+                "Value": pd.to_numeric(_cell_val(rows_42, r, 20), errors="coerce"),
+                "Actual Weight": pd.to_numeric(_cell_val(rows_42, r, 21), errors="coerce"),
             }
         )
     df_exec = pd.DataFrame(exec_records)
+    if df_exec.empty or not set(TICKERS).issubset(set(df_exec["Stock"].values)):
+        raise ValueError(
+            f"Execution allocation table (Cols O:U) is missing required tickers {TICKERS} "
+            f"in '{path.name}' (sheet '4.2-4.3')."
+        )
 
     lot_rows = df_exec[df_exec["Stock"].isin(TICKERS)].set_index("Stock")
     shares = {t: float(lot_rows.loc[t, "Quantity"]) for t in TICKERS}
@@ -921,45 +1126,91 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
         else (init_capital - invested_init)
     )
 
-    calib_title_row = _find_row_containing(
-        ws_42, "STOP-LOSS CALIBRATION", col_idx=1, max_scan=60
-    )
+    # 4. Parse Weekly Portfolio Snapshots (Cols O:R, Rows 10..15) filtered to monitoring window
+    weekly_records: List[Dict[str, Any]] = []
+    for r in range(10, min(len(rows_42), 19) + 1):
+        w_dt = _parse_excel_date(_cell_val(rows_42, r, 15))
+        w_val = pd.to_numeric(_cell_val(rows_42, r, 16), errors="coerce")
+        if pd.isna(w_dt) or pd.isna(w_val):
+            continue
+        if MONITORING_START_DATE <= w_dt <= MONITORING_END_DATE:
+            weekly_records.append(
+                {
+                    "Date": w_dt,
+                    "Portfolio Value (VND)": float(w_val),
+                    "Cumulative Return": float(
+                        pd.to_numeric(_cell_val(rows_42, r, 17), errors="coerce")
+                    ),
+                    "Loss (VND)": float(
+                        pd.to_numeric(_cell_val(rows_42, r, 18), errors="coerce")
+                    ),
+                }
+            )
+    df_weekly = pd.DataFrame(weekly_records)
+
+    # 5. Parse Stop-Loss Calibration Table dynamically from calib_title_row
     calib_header_row = calib_title_row + 1
     calib_records: List[Dict[str, Any]] = []
-    for r in range(calib_header_row + 1, calib_header_row + 4):
-        stk = str(ws_42.cell(r, 1).value).strip()
+    for r in range(calib_header_row + 1, min(len(rows_42), calib_header_row + 10) + 1):
+        raw_stk = _cell_val(rows_42, r, 1)
+        if raw_stk is None:
+            break
+        stk = str(raw_stk).strip()
+        if stk not in TICKERS:
+            continue
         calib_records.append(
             {
                 "Stock": stk,
-                "1Y Daily Stdev": float(ws_42.cell(r, 2).value),
-                "10D Vol (1σ)": float(ws_42.cell(r, 3).value),
-                "1.5σ": float(ws_42.cell(r, 4).value),
-                "2σ": float(ws_42.cell(r, 5).value),
-                "2.5σ": float(ws_42.cell(r, 6).value),
-                "Final Stop-Loss": float(ws_42.cell(r, 7).value),
-                "Entry Price": float(ws_42.cell(r, 8).value),
-                "Stop-Loss Price": float(ws_42.cell(r, 9).value),
-                "Actual Weight": float(ws_42.cell(r, 10).value),
-                "Max Loss (VND)": float(ws_42.cell(r, 11).value),
-                "Portfolio DD Contrib.": float(ws_42.cell(r, 12).value),
+                "1Y Daily Stdev": float(_cell_val(rows_42, r, 2)),
+                "10D Vol (1σ)": float(_cell_val(rows_42, r, 3)),
+                "1.5σ": float(_cell_val(rows_42, r, 4)),
+                "2σ": float(_cell_val(rows_42, r, 5)),
+                "2.5σ": float(_cell_val(rows_42, r, 6)),
+                "Final Stop-Loss": float(_cell_val(rows_42, r, 7)),
+                "Entry Price": float(_cell_val(rows_42, r, 8)),
+                "Stop-Loss Price": float(_cell_val(rows_42, r, 9)),
+                "Actual Weight": float(_cell_val(rows_42, r, 10)),
+                "Max Loss (VND)": float(_cell_val(rows_42, r, 11)),
+                "Portfolio DD Contrib.": float(_cell_val(rows_42, r, 12)),
             }
         )
     df_calib = pd.DataFrame(calib_records)
+    if df_calib.empty or not set(TICKERS).issubset(set(df_calib["Stock"].values)):
+        raise ValueError(
+            f"Stop-Loss Calibration table is incomplete in '{path.name}' (sheet '4.2-4.3')."
+        )
     calib_by_ticker = df_calib.set_index("Stock").to_dict(orient="index")
+    stop_loss_thresholds = {
+        t: -abs(float(calib_by_ticker[t]["Final Stop-Loss"])) for t in TICKERS
+    }
 
+    # 6. Compute daily returns, cumulative changes, stop-loss states, and portfolio valuation
+    xl_status_col_map = {
+        "DHG": "DHG Stop-Loss (>10%)",
+        "BMP": "BMP Stop-Loss (>10%)",
+        "GMD": "GMD Stop-Loss (>15%)",
+    }
     for t in TICKERS:
         entry_px = float(df_stop.loc[0, t])
-        sl_mag = float(calib_by_ticker[t]["Final Stop-Loss"])
-        thresh = -abs(sl_mag)
+        thresh = stop_loss_thresholds[t]
         df_stop[f"{t}_daily_ret"] = df_stop[t].pct_change()
         df_stop[f"{t}_cum_chg"] = (df_stop[t] - entry_px) / entry_px
         df_stop[f"{t}_sl_thresh"] = thresh
         df_stop[f"{t}_sl_price"] = entry_px * (1.0 + thresh)
-        df_stop[f"{t}_xl_status"] = np.where(
+
+        # Preserve original workbook reported status separately from Python's 3-tier status
+        raw_xl_status = df_stop[xl_status_col_map[t]].astype("object")
+        fallback_xl_status = np.where(
             df_stop[f"{t}_cum_chg"] <= thresh,
             "TRIGGER STOP-LOSS (Sell)",
             "Safe - Hold",
         )
+        df_stop[f"{t}_xl_status"] = np.where(
+            raw_xl_status.notna() & (raw_xl_status.astype(str).str.strip() != ""),
+            raw_xl_status.astype(str).str.strip(),
+            fallback_xl_status,
+        )
+
         df_stop[f"{t}_status"] = np.select(
             [
                 df_stop[f"{t}_cum_chg"] <= thresh,
@@ -985,25 +1236,53 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
             df_stop[f"{t}_val_VND"] / df_stop["Equity_Value_VND"]
         )
 
-    ws_bm = wb["4.4 Benchmark"]
+    # 7. Parse Benchmark Comparison ('4.4 Benchmark') strictly within 26/10/2026 - 04/12/2026
     bm_records: List[Dict[str, Any]] = []
-    for r in range(2, ws_bm.max_row + 1):
-        dt_val = pd.to_datetime(ws_bm.cell(r, 1).value, errors="coerce")
-        vn_val = ws_bm.cell(r, 2).value
-        if pd.isna(dt_val) or not isinstance(vn_val, (int, float)):
-            break
+    for r in range(2, len(rows_bm) + 1):
+        dt_val = _parse_excel_date(_cell_val(rows_bm, r, 1))
+        vn_val = pd.to_numeric(_cell_val(rows_bm, r, 2), errors="coerce")
+        dhg_val = pd.to_numeric(_cell_val(rows_bm, r, 3), errors="coerce")
+        bmp_val = pd.to_numeric(_cell_val(rows_bm, r, 4), errors="coerce")
+        gmd_val = pd.to_numeric(_cell_val(rows_bm, r, 5), errors="coerce")
+        if pd.isna(dt_val) or pd.isna(vn_val) or pd.isna(dhg_val) or pd.isna(bmp_val) or pd.isna(gmd_val):
+            continue
         bm_records.append(
             {
                 "Date": dt_val,
                 "VN-INDEX": float(vn_val),
-                "DHG": float(ws_bm.cell(r, 3).value),
-                "BMP": float(ws_bm.cell(r, 4).value),
-                "GMD": float(ws_bm.cell(r, 5).value),
-                "Index_100_xl": pd.to_numeric(ws_bm.cell(r, 11).value, errors="coerce"),
-                "Portfolio_100_xl": pd.to_numeric(ws_bm.cell(r, 12).value, errors="coerce"),
+                "DHG": float(dhg_val),
+                "BMP": float(bmp_val),
+                "GMD": float(gmd_val),
+                "Index_100_xl": pd.to_numeric(_cell_val(rows_bm, r, 11), errors="coerce"),
+                "Portfolio_100_xl": pd.to_numeric(_cell_val(rows_bm, r, 12), errors="coerce"),
             }
         )
-    df_bench = pd.DataFrame(bm_records).sort_values("Date").reset_index(drop=True)
+
+    if not bm_records:
+        raise ValueError(
+            f"No benchmark comparison observations found in '{path.name}' (sheet '4.4 Benchmark')."
+        )
+
+    df_bench_all = (
+        pd.DataFrame(bm_records)
+        .sort_values("Date")
+        .drop_duplicates(subset=["Date"], keep="first")
+        .reset_index(drop=True)
+    )
+    df_bench = (
+        df_bench_all[
+            (df_bench_all["Date"] >= MONITORING_START_DATE)
+            & (df_bench_all["Date"] <= MONITORING_END_DATE)
+        ]
+        .sort_values("Date")
+        .reset_index(drop=True)
+    )
+    if df_bench.empty:
+        raise ValueError(
+            f"No benchmark rows found in '{path.name}' (sheet '4.4 Benchmark') within "
+            f"{MONITORING_START_DATE.strftime('%d/%m/%Y')} - {MONITORING_END_DATE.strftime('%d/%m/%Y')}."
+        )
+
     df_bench["r_VNIndex"] = df_bench["VN-INDEX"].pct_change()
     for t in TICKERS:
         df_bench[f"r_{t}"] = df_bench[t].pct_change()
@@ -1013,42 +1292,98 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     df_bench["VNIndex_Cum_Return"] = (df_bench["VNIndex_100"] - 100.0) / 100.0
     df_bench["Portfolio_Cum_Return"] = (df_bench["Portfolio_100"] - 100.0) / 100.0
 
-    ws_s1 = wb["Sheet1"]
+    benchmark_summary = {
+        "beta_portfolio": pd.to_numeric(_cell_val(rows_bm, 6, 16), errors="coerce"),
+        "vol_portfolio_250": pd.to_numeric(_cell_val(rows_bm, 6, 17), errors="coerce"),
+        "vol_vnindex_250": pd.to_numeric(_cell_val(rows_bm, 6, 18), errors="coerce"),
+        "total_return_vnindex": pd.to_numeric(_cell_val(rows_bm, 10, 16), errors="coerce"),
+        "total_return_portfolio": pd.to_numeric(_cell_val(rows_bm, 10, 17), errors="coerce"),
+        "stock_total_returns": {
+            "DHG": pd.to_numeric(_cell_val(rows_bm, 13, 16), errors="coerce"),
+            "BMP": pd.to_numeric(_cell_val(rows_bm, 13, 17), errors="coerce"),
+            "GMD": pd.to_numeric(_cell_val(rows_bm, 13, 18), errors="coerce"),
+        },
+        "stock_betas": {
+            "DHG": pd.to_numeric(_cell_val(rows_bm, 16, 16), errors="coerce"),
+            "BMP": pd.to_numeric(_cell_val(rows_bm, 16, 17), errors="coerce"),
+            "GMD": pd.to_numeric(_cell_val(rows_bm, 16, 18), errors="coerce"),
+        },
+    }
+
+    # 8. Parse Historical Reference Sheets ('Sheet1' and 'LichSuGia') strictly as reference data
     s1_records: List[Dict[str, Any]] = []
-    for r in range(2, ws_s1.max_row + 1):
-        dt_val = pd.to_datetime(ws_s1.cell(r, 1).value, errors="coerce")
-        vn_val = ws_s1.cell(r, 2).value
-        if pd.isna(dt_val) or not isinstance(vn_val, (int, float)):
-            break
+    for r in range(2, len(rows_s1) + 1):
+        dt_val = _parse_excel_date(_cell_val(rows_s1, r, 1))
+        vn_val = pd.to_numeric(_cell_val(rows_s1, r, 2), errors="coerce")
+        dhg_val = pd.to_numeric(_cell_val(rows_s1, r, 3), errors="coerce")
+        bmp_val = pd.to_numeric(_cell_val(rows_s1, r, 4), errors="coerce")
+        gmd_val = pd.to_numeric(_cell_val(rows_s1, r, 5), errors="coerce")
+        if pd.isna(dt_val) or pd.isna(vn_val):
+            continue
         s1_records.append(
             {
                 "Date": dt_val,
                 "VN-INDEX": float(vn_val),
-                "DHG": float(ws_s1.cell(r, 3).value),
-                "BMP": float(ws_s1.cell(r, 4).value),
-                "GMD": float(ws_s1.cell(r, 5).value),
+                "DHG": float(dhg_val) if pd.notna(dhg_val) else np.nan,
+                "BMP": float(bmp_val) if pd.notna(bmp_val) else np.nan,
+                "GMD": float(gmd_val) if pd.notna(gmd_val) else np.nan,
             }
         )
-    df_sheet1 = pd.DataFrame(s1_records).sort_values("Date").reset_index(drop=True)
+    df_sheet1 = (
+        pd.DataFrame(s1_records)
+        .sort_values("Date")
+        .drop_duplicates(subset=["Date"], keep="first")
+        .reset_index(drop=True)
+    )
 
-    ws_sc = wb["Scenerio Analysis"]
+    lsg_records: List[Dict[str, Any]] = []
+    for r in range(2, len(rows_lsg) + 1):
+        sym = _cell_val(rows_lsg, r, 1)
+        dt_val = _parse_excel_date(_cell_val(rows_lsg, r, 2), dayfirst=True)
+        close_val = pd.to_numeric(_cell_val(rows_lsg, r, 3), errors="coerce")
+        adj_val = pd.to_numeric(_cell_val(rows_lsg, r, 4), errors="coerce")
+        if sym is None or pd.isna(dt_val) or pd.isna(close_val):
+            continue
+        lsg_records.append(
+            {
+                "Ticker": str(sym).strip(),
+                "Date": dt_val,
+                "Close": float(close_val),
+                "Adjusted_Close": float(adj_val) if pd.notna(adj_val) else float(close_val),
+            }
+        )
+    df_lich_su_gia = (
+        pd.DataFrame(lsg_records)
+        .sort_values(["Ticker", "Date"])
+        .reset_index(drop=True)
+        if lsg_records
+        else pd.DataFrame(columns=["Ticker", "Date", "Close", "Adjusted_Close"])
+    )
+
+    # 9. Parse Hypothetical 2026-2031 Scenario Analysis ('Scenerio Analysis')
     scen_rows: List[Dict[str, Any]] = []
-    for r in range(2, 7):
-        lbl = ws_sc.cell(r, 1).value
-        if lbl is None:
+    for r in range(2, min(len(rows_sc), 10) + 1):
+        lbl = _cell_val(rows_sc, r, 1)
+        init_cap_cell = pd.to_numeric(_cell_val(rows_sc, r, 3), errors="coerce")
+        if lbl is None or pd.isna(init_cap_cell):
+            if scen_rows:
+                break
             continue
         scen_rows.append(
             {
                 "Stock / Benchmark": str(lbl).strip(),
-                "Weight": pd.to_numeric(ws_sc.cell(r, 2).value, errors="coerce"),
-                "Initial Capital (VND)": float(ws_sc.cell(r, 3).value),
-                "Bear Case": float(ws_sc.cell(r, 4).value),
-                "Base Case": float(ws_sc.cell(r, 5).value),
-                "Bull Case": float(ws_sc.cell(r, 6).value),
+                "Weight": pd.to_numeric(_cell_val(rows_sc, r, 2), errors="coerce"),
+                "Initial Capital (VND)": float(init_cap_cell),
+                "Bear Case": float(_cell_val(rows_sc, r, 4)),
+                "Base Case": float(_cell_val(rows_sc, r, 5)),
+                "Bull Case": float(_cell_val(rows_sc, r, 6)),
             }
         )
     df_scen = pd.DataFrame(scen_rows)
-    wb.close()
+    if df_scen.empty:
+        raise ValueError(
+            f"Scenario table is empty in '{path.name}' (sheet 'Scenerio Analysis')."
+        )
 
     cagr_map: Dict[str, Dict[str, float]] = {}
     init_cap_map: Dict[str, float] = {}
@@ -1061,27 +1396,61 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
             "Bull Case": float(row["Bull Case"]),
         }
 
-    portfolio_cagrs = {
-        scen: float(sum(weights[t] * cagr_map[t][scen] for t in TICKERS))
-        for scen in ["Bear Case", "Base Case", "Bull Case"]
-    }
+    if "TOTAL PORTFOLIO" in cagr_map:
+        portfolio_cagrs = dict(cagr_map["TOTAL PORTFOLIO"])
+    else:
+        portfolio_cagrs = {
+            scen: float(sum(weights[t] * cagr_map[t][scen] for t in TICKERS))
+            for scen in ["Bear Case", "Base Case", "Bull Case"]
+        }
+
+    # Build 2026-2031 projection tables matching Scenerio Analysis formulas for all 3 scenarios
+    proj_years = list(range(2026, 2032))
+    scenario_projections: Dict[str, pd.DataFrame] = {}
+    port_init = init_cap_map.get("TOTAL PORTFOLIO", init_capital)
+    vn_init = init_cap_map.get("VN-INDEX", init_capital)
+    for scen_name in ["Bear Case", "Base Case", "Bull Case"]:
+        p_cagr = portfolio_cagrs[scen_name]
+        vn_cagr = cagr_map["VN-INDEX"][scen_name]
+        proj_recs: List[Dict[str, Any]] = []
+        for yr in proj_years:
+            t_exp = yr - 2026
+            rec: Dict[str, Any] = {
+                "YEAR": yr,
+                "Portfolio (VND)": float(port_init * ((1.0 + p_cagr) ** t_exp)),
+                "VN-Index (VND)": float(vn_init * ((1.0 + vn_cagr) ** t_exp)),
+            }
+            for t in TICKERS:
+                rec[f"{t} Value (VND)"] = float(
+                    init_cap_map[t] * ((1.0 + cagr_map[t][scen_name]) ** t_exp)
+                )
+            proj_recs.append(rec)
+        scenario_projections[scen_name] = pd.DataFrame(proj_recs)
 
     return {
         "source_file": path.name,
+        "monitoring_start_date": df_stop["DATE"].min(),
+        "monitoring_end_date": df_stop["DATE"].max(),
+        "monitoring_obs_count": int(len(df_stop)),
         "weights": weights,
         "initial_capital_vnd": init_capital,
         "df_stop": df_stop,
         "df_exec": df_exec,
+        "df_weekly": df_weekly,
         "df_calib": df_calib,
         "calib_by_ticker": calib_by_ticker,
+        "stop_loss_thresholds": stop_loss_thresholds,
         "shares": shares,
         "residual_cash": residual_cash,
         "df_bench": df_bench,
+        "benchmark_summary": benchmark_summary,
         "df_sheet1": df_sheet1,
+        "df_lich_su_gia": df_lich_su_gia,
         "df_scen": df_scen,
         "cagr_map": cagr_map,
         "init_cap_map": init_cap_map,
         "portfolio_cagrs": portfolio_cagrs,
+        "scenario_projections": scenario_projections,
     }
 
 
@@ -1328,9 +1697,6 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         else TARGET_ANNUAL_RETURN
     )
 
-    # Columns L..U (min_col=12, max_col=21):
-    # row[0]=Port ID, row[1..3]=Random numbers, row[4..6]=Normalized Weights (DHG,BMP,GMD),
-    # row[7]=Port. Std. Deviation, row[8]=Port. E(R), row[9]=PV at 11% (VND bn)
     sim_records: List[Dict[str, float]] = []
     for row in ws.iter_rows(
         min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True
