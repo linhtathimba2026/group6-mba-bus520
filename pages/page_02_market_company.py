@@ -6,10 +6,10 @@ Reads directly from 'Step 3.1 Main comparison.xlsx' across 3 industry sheets:
   - Logistics & Port Operations ('GMD-VSC-PDN'): GMD, VSC, PDN
 """
 
+import html
 from typing import Any, Dict, List
 import numpy as np
 import pandas as pd
-import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
@@ -28,6 +28,8 @@ INDUSTRY_ORDER: List[str] = [
     "Logistics & Port Operations",
 ]
 
+PERIOD_CATEGORIES: List[str] = [str(p) for p in INDUSTRY_REPORTING_PERIODS]
+
 PERIOD_DISPLAY_LABELS: Dict[str, str] = {
     "2021": "FY 2021 (Full Year)",
     "2022": "FY 2022 (Full Year)",
@@ -37,14 +39,221 @@ PERIOD_DISPLAY_LABELS: Dict[str, str] = {
     "9M/2026": "9M/2026 (Q1–Q3 Cumulative, Unannualized)",
 }
 
+OVERVIEW_KPI_SPECS: List[Dict[str, str]] = [
+    {
+        "excel_label": "Net Revenue",
+        "short_label": "Revenue",
+        "full_tooltip": "Net Revenue (VND billion, 9M/2026 cumulative)",
+        "unit": "VND bn",
+    },
+    {
+        "excel_label": "Net Profit After Tax",
+        "short_label": "NPAT",
+        "full_tooltip": "Net Profit After Tax (VND billion, 9M/2026 cumulative)",
+        "unit": "VND bn",
+    },
+    {
+        "excel_label": "Gross Profit Margin (GPM, %)",
+        "short_label": "GPM",
+        "full_tooltip": "Gross Profit Margin (%, 9M/2026)",
+        "unit": "%",
+    },
+    {
+        "excel_label": "Net Profit Margin (NPM, %)",
+        "short_label": "NPM",
+        "full_tooltip": "Net Profit Margin (%, 9M/2026)",
+        "unit": "%",
+    },
+    {
+        "excel_label": "Return on Average Equity (ROAE, %)",
+        "short_label": "ROAE",
+        "full_tooltip": "Return on Average Equity (%, 9M/2026 unannualized)",
+        "unit": "%",
+    },
+    {
+        "excel_label": "Current Ratio (CR, x)",
+        "short_label": "Current Ratio",
+        "full_tooltip": "Current Ratio (multiple x, as of 9M/2026)",
+        "unit": "x",
+    },
+]
+
 
 def _get_val(df_ind: pd.DataFrame, metric: str, ticker: str, period: str) -> float:
     """Retrieve a single scalar value from the active industry DataFrame."""
     sub = df_ind[(df_ind["Metric"] == metric) & (df_ind["Ticker"] == ticker)]
-    if sub.empty:
+    if sub.empty or period not in sub.columns:
         return np.nan
     val = sub.iloc[0][period]
     return float(val) if pd.notna(val) else np.nan
+
+
+def _format_overview_kpi_value(val: float, unit: str) -> str:
+    """Format Section A KPI numbers with full digits, thousands separators, and max 1% decimal."""
+    if val is None or pd.isna(val):
+        return "N/A"
+    num = float(val)
+    if unit == "VND bn":
+        return f"{num:,.0f}" if abs(num - round(num)) < 1e-6 else f"{num:,.1f}"
+    if unit == "%":
+        return f"{num:,.1f}%"
+    if unit == "x":
+        return f"{num:,.2f}x"
+    return f"{num:,.2f}"
+
+
+def _build_company_overview_card_html(
+    df_ind: pd.DataFrame,
+    ticker: str,
+    company_name: str,
+    accent_color: str,
+    is_holding: bool,
+    weight_pct: float,
+) -> str:
+    """Build a responsive, non-truncating HTML KPI card for one company."""
+    badge_text = (
+        f"Portfolio Holding ({weight_pct:.1f}%)" if is_holding else "Industry Peer"
+    )
+    badge_bg = accent_color if is_holding else "#E2E8F0"
+    badge_fg = "#FFFFFF" if is_holding else "#334155"
+
+    tile_html_parts: List[str] = []
+    for spec in OVERVIEW_KPI_SPECS:
+        raw_val = _get_val(df_ind, spec["excel_label"], ticker, "9M/2026")
+        display_val = _format_overview_kpi_value(raw_val, spec["unit"])
+        exact_note = (
+            f"Exact: {raw_val:,.2f}" if pd.notna(raw_val) else "Missing value"
+        )
+        tooltip_attr = html.escape(f"{spec['full_tooltip']} — {exact_note}")
+        label_html = html.escape(spec["short_label"])
+        unit_html = html.escape(spec["unit"])
+        val_html = html.escape(display_val)
+
+        tile_html_parts.append(
+            f"""
+            <div title="{tooltip_attr}" style="
+                background: #F8FAFC;
+                border: 1px solid #E2E8F0;
+                border-radius: 8px;
+                padding: 8px 6px;
+                min-width: 0;
+                display: flex;
+                flex-direction: column;
+                justify-content: space-between;
+            ">
+                <div style="
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    color: #334155;
+                    line-height: 1.25;
+                    min-height: 2.5em;
+                    white-space: normal;
+                    overflow-wrap: break-word;
+                    word-break: normal;
+                ">{label_html}</div>
+                <div style="
+                    font-size: clamp(18px, 1.3vw, 22px);
+                    font-weight: 700;
+                    color: #0F172A;
+                    line-height: 1.2;
+                    margin: 4px 0 2px 0;
+                    white-space: nowrap;
+                    overflow: visible;
+                    text-overflow: clip;
+                    font-variant-numeric: tabular-nums;
+                ">{val_html}</div>
+                <div style="
+                    font-size: 11px;
+                    font-weight: 500;
+                    color: #64748B;
+                    line-height: 1.1;
+                ">{unit_html}</div>
+            </div>
+            """
+        )
+
+    tiles_joined = "".join(tile_html_parts)
+    safe_ticker = html.escape(ticker)
+    safe_name = html.escape(company_name)
+    safe_badge = html.escape(badge_text)
+
+    return f"""
+    <div style="
+        border: 1px solid #CBD5E1;
+        border-top: 4px solid {accent_color};
+        border-radius: 10px;
+        padding: 14px 14px 12px 14px;
+        background-color: #FFFFFF;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        height: 100%;
+    ">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <span style="font-size:21px; font-weight:800; color:{accent_color}; letter-spacing:0.2px;">
+                {safe_ticker}
+            </span>
+            <span style="
+                background-color:{badge_bg};
+                color:{badge_fg};
+                padding:3px 9px;
+                border-radius:12px;
+                font-size:11px;
+                font-weight:600;
+                white-space:nowrap;
+            ">{safe_badge}</span>
+        </div>
+        <div style="font-size:13px; font-weight:500; color:#475569; margin-top:2px;">
+            {safe_name}
+        </div>
+        <div style="font-size:11px; color:#64748B; margin:4px 0 10px 0;">
+            Reporting Period: <b>9M/2026 (Q1–Q3 Cumulative)</b>
+        </div>
+        <div style="
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 8px 6px;
+        ">
+            {tiles_joined}
+        </div>
+    </div>
+    """
+
+
+def _prepare_profitability_trend_df(
+    df_ind: pd.DataFrame,
+    metric_label: str,
+    tickers: List[str],
+) -> pd.DataFrame:
+    """Build and validate a tidy long-form DataFrame (Ticker, Period, Value) for line plotting."""
+    sub = df_ind[df_ind["Metric"] == metric_label].copy()
+    ordered_tickers = [str(t) for t in tickers]
+    records: List[Dict[str, Any]] = []
+
+    for t in ordered_tickers:
+        row_t = sub[sub["Ticker"].astype(str) == t]
+        for p in PERIOD_CATEGORIES:
+            raw_val = (
+                row_t.iloc[0][p]
+                if (not row_t.empty and p in row_t.columns)
+                else np.nan
+            )
+            num_val = pd.to_numeric(raw_val, errors="coerce")
+            records.append(
+                {
+                    "Ticker": t,
+                    "Period": str(p),
+                    "Value": float(num_val) if pd.notna(num_val) else np.nan,
+                }
+            )
+
+    df_plot = pd.DataFrame(records)
+    df_plot["Ticker"] = pd.Categorical(
+        df_plot["Ticker"], categories=ordered_tickers, ordered=True
+    )
+    df_plot["Period"] = pd.Categorical(
+        df_plot["Period"], categories=PERIOD_CATEGORIES, ordered=True
+    )
+    df_plot = df_plot.sort_values(["Ticker", "Period"]).reset_index(drop=True)
+    return df_plot
 
 
 def _make_period_bar_chart(
@@ -56,16 +265,18 @@ def _make_period_bar_chart(
     period: str,
     chart_title: str,
 ) -> go.Figure:
-    """Build a single-period 3-company comparison bar chart with clean value labels."""
-    vals = [_get_val(df_ind, metric_label, t, period) for t in tickers]
-    text_labels = [format_industry_metric_value(v, unit) for v in vals]
+    """Build a single-period 3-company comparison bar chart with categorical X-axis."""
+    ordered_tickers = [str(t) for t in tickers]
+    vals = [_get_val(df_ind, metric_label, t, period) for t in ordered_tickers]
+    y_clean = [float(v) if pd.notna(v) else None for v in vals]
+    text_labels = [format_industry_metric_value(v, unit, pct_decimals=1) for v in vals]
 
     fig = go.Figure(
         data=[
             go.Bar(
-                x=tickers,
-                y=vals,
-                marker_color=[colors[t] for t in tickers],
+                x=ordered_tickers,
+                y=y_clean,
+                marker_color=[colors[t] for t in ordered_tickers],
                 text=text_labels,
                 textposition="outside",
                 cliponaxis=False,
@@ -80,11 +291,19 @@ def _make_period_bar_chart(
     finite_vals = [v for v in vals if pd.notna(v)]
     y_max = max(finite_vals) * 1.22 if finite_vals and max(finite_vals) > 0 else None
 
+    fig.update_xaxes(
+        type="category",
+        categoryorder="array",
+        categoryarray=ordered_tickers,
+        title_text=None,
+    )
+    fig.update_yaxes(
+        title_text=unit,
+        range=[0, y_max] if y_max else None,
+        gridcolor="rgba(148,163,184,0.2)",
+    )
     fig.update_layout(
         title=dict(text=chart_title, font=dict(size=14)),
-        xaxis_title=None,
-        yaxis_title=unit,
-        yaxis=dict(range=[0, y_max] if y_max else None, gridcolor="rgba(148,163,184,0.2)"),
         margin=dict(l=16, r=16, t=46, b=24),
         height=305,
         showlegend=False,
@@ -102,50 +321,60 @@ def _make_trend_line_chart(
     colors: Dict[str, str],
     chart_title: str,
 ) -> go.Figure:
-    """Build a 2021–9M/2026 trend line chart distinguishing full years from 9M/2026."""
+    """Build a 2021–9M/2026 profitability line chart with explicit categorical X-axis."""
+    ordered_tickers = [str(t) for t in tickers]
+    df_plot = _prepare_profitability_trend_df(df_ind, metric_label, ordered_tickers)
+
     fig = go.Figure()
-    for t in tickers:
-        y_vals = [_get_val(df_ind, metric_label, t, p) for p in INDUSTRY_REPORTING_PERIODS]
-        hover_txt = [
-            f"<b>{t}</b> | {p}<br>{metric_label}: {format_industry_metric_value(v, unit)}"
-            for p, v in zip(INDUSTRY_REPORTING_PERIODS, y_vals)
+    for t in ordered_tickers:
+        sub_t = df_plot[df_plot["Ticker"] == t].sort_values("Period")
+        x_periods = [str(p) for p in sub_t["Period"].tolist()]
+        y_values = [
+            float(v) if pd.notna(v) else None for v in sub_t["Value"].tolist()
         ]
+
         fig.add_trace(
             go.Scatter(
-                x=INDUSTRY_REPORTING_PERIODS,
-                y=y_vals,
+                x=x_periods,
+                y=y_values,
                 mode="lines+markers",
                 name=t,
+                connectgaps=False,
                 line=dict(color=colors[t], width=2.6),
                 marker=dict(size=8, color=colors[t]),
-                text=hover_txt,
-                hovertemplate="%{text}<extra></extra>",
+                hovertemplate=(
+                    f"<b>{t}</b><br>"
+                    "Reporting Period: %{x}<br>"
+                    f"{metric_label}: %{{y:.2f}}%<extra></extra>"
+                ),
             )
         )
 
-    fig.add_vline(
-        x=4.5,
-        line_width=1.2,
-        line_dash="dash",
-        line_color="rgba(100,116,139,0.65)",
+    fig.update_xaxes(
+        type="category",
+        categoryorder="array",
+        categoryarray=PERIOD_CATEGORIES,
+        tickmode="array",
+        tickvals=PERIOD_CATEGORIES,
+        ticktext=PERIOD_CATEGORIES,
+        title_text=None,
     )
-    fig.add_annotation(
-        x="9M/2026",
-        y=1.04,
-        yref="paper",
-        text="9M/2026 (Q1–Q3)",
-        showarrow=False,
-        font=dict(size=10, color="#64748B"),
+    fig.update_yaxes(
+        title_text=unit,
+        ticksuffix="%",
+        gridcolor="rgba(148,163,184,0.2)",
     )
-
     fig.update_layout(
-        title=dict(text=chart_title, font=dict(size=14)),
-        xaxis_title=None,
-        yaxis_title=unit,
-        yaxis=dict(gridcolor="rgba(148,163,184,0.2)"),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1.0),
-        margin=dict(l=16, r=16, t=54, b=24),
-        height=315,
+        title=dict(text=chart_title, font=dict(size=14), x=0.0, xanchor="left"),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.02,
+            xanchor="right",
+            x=1.0,
+        ),
+        margin=dict(l=20, r=20, t=58, b=28),
+        height=325,
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
     )
@@ -168,7 +397,7 @@ def _build_formatted_slice_table(
         row_dict: Dict[str, Any] = {"Indicator": m, "Unit": unit}
         for t in tickers:
             val = _get_val(df_ind, m, t, period)
-            row_dict[t] = format_industry_metric_value(val, unit)
+            row_dict[t] = format_industry_metric_value(val, unit, pct_decimals=1)
         rows.append(row_dict)
     return pd.DataFrame(rows)
 
@@ -180,7 +409,6 @@ def _generate_industry_insights(
     company_names: Dict[str, str],
 ) -> Dict[str, Any]:
     """Generate objective, data-grounded analytical insights strictly from Excel numbers."""
-    # 1. Scale in 9M/2026 & FY 2025
     rev_9m = {t: _get_val(df_ind, "Net Revenue", t, "9M/2026") for t in tickers}
     npat_9m = {t: _get_val(df_ind, "Net Profit After Tax", t, "9M/2026") for t in tickers}
     assets_9m = {t: _get_val(df_ind, "Total Assets", t, "9M/2026") for t in tickers}
@@ -191,7 +419,6 @@ def _generate_industry_insights(
     npat_leader = max(tickers, key=lambda t: npat_9m[t])
     asset_leader = max(tickers, key=lambda t: assets_9m[t])
 
-    # 2. Profitability & efficiency in 9M/2026
     gpm_9m = {t: _get_val(df_ind, "Gross Profit Margin (GPM, %)", t, "9M/2026") for t in tickers}
     npm_9m = {t: _get_val(df_ind, "Net Profit Margin (NPM, %)", t, "9M/2026") for t in tickers}
     roae_9m = {t: _get_val(df_ind, "Return on Average Equity (ROAE, %)", t, "9M/2026") for t in tickers}
@@ -202,7 +429,6 @@ def _generate_industry_insights(
     roae_leader = max(tickers, key=lambda t: roae_9m[t])
     roaa_leader = max(tickers, key=lambda t: roaa_9m[t])
 
-    # 3. Liquidity & Solvency in 9M/2026
     cr_9m = {t: _get_val(df_ind, "Current Ratio (CR, x)", t, "9M/2026") for t in tickers}
     da_9m = {t: _get_val(df_ind, "Debt-to-Total Assets Ratio (D/A, %)", t, "9M/2026") for t in tickers}
     de_9m = {t: _get_val(df_ind, "Debt-to-Equity Ratio (D/E, %)", t, "9M/2026") for t in tickers}
@@ -212,7 +438,6 @@ def _generate_industry_insights(
     da_lowest = min(tickers, key=lambda t: da_9m[t])
     de_lowest = min(tickers, key=lambda t: de_9m[t])
 
-    # 4. Valuation in 9M/2026
     pe_9m = {t: _get_val(df_ind, "Price-to-Earnings Ratio (P/E, x)", t, "9M/2026") for t in tickers}
     pb_9m = {t: _get_val(df_ind, "Price-to-Book Value Ratio (P/B, x)", t, "9M/2026") for t in tickers}
     eps_9m = {t: _get_val(df_ind, "Earnings per Share (EPS, VND)", t, "9M/2026") for t in tickers}
@@ -223,20 +448,18 @@ def _generate_industry_insights(
     pb_low = min(tickers, key=lambda t: pb_9m[t])
     pb_high = max(tickers, key=lambda t: pb_9m[t])
 
-    # 5. Full-year revenue change 2021 -> 2025
     rev_growth_21_25 = {
         t: ((rev_25[t] - rev_21[t]) / rev_21[t] * 100.0) if rev_21[t] else np.nan
         for t in tickers
     }
     fastest_rev_21_25 = max(tickers, key=lambda t: rev_growth_21_25[t])
 
-    # 6. Flag zero or extreme figures across all periods
     validation_flags: List[str] = []
     for _, row in df_ind.iterrows():
         t = row["Ticker"]
         m = row["Metric"]
         u = row["Unit"]
-        for p in INDUSTRY_REPORTING_PERIODS:
+        for p in PERIOD_CATEGORIES:
             val = row[p]
             if pd.isna(val):
                 validation_flags.append(f"**{t} – {m} ({p})**: Missing value (`NaN`).")
@@ -257,8 +480,8 @@ def _generate_industry_insights(
         (
             f"**Scale vs. Efficiency ({industry_name}):** **{rev_leader}** ({company_names[rev_leader]}) leads on top-line and bottom-line scale in 9M/2026 "
             f"(Net Revenue: **{rev_9m[rev_leader]:,.0f} VND bn**; NPAT: **{npat_9m[npat_leader]:,.0f} VND bn**; Total Assets: **{assets_9m[asset_leader]:,.0f} VND bn**). "
-            f"However, scale does not automatically translate into the highest capital efficiency: **{gpm_leader}** leads Gross Profit Margin (**{gpm_9m[gpm_leader]:.2f}%**), "
-            f"**{npm_leader}** leads Net Profit Margin (**{npm_9m[npm_leader]:.2f}%**), and **{roae_leader}** leads ROAE (**{roae_9m[roae_leader]:.2f}%**) and ROAA (**{roaa_9m[roaa_leader]:.2f}%**) in 9M/2026."
+            f"However, scale does not automatically translate into the highest capital efficiency: **{gpm_leader}** leads Gross Profit Margin (**{gpm_9m[gpm_leader]:.1f}%**), "
+            f"**{npm_leader}** leads Net Profit Margin (**{npm_9m[npm_leader]:.1f}%**), and **{roae_leader}** leads ROAE (**{roae_9m[roae_leader]:.1f}%**) and ROAA (**{roaa_9m[roaa_leader]:.1f}%**) in 9M/2026."
         ),
         (
             f"**Liquidity Position:** **{cr_leader}** maintains the highest short-term liquidity buffer in 9M/2026 with a Current Ratio of **{cr_9m[cr_leader]:.2f}x**, "
@@ -267,8 +490,8 @@ def _generate_industry_insights(
             + "."
         ),
         (
-            f"**Debt Structure & Solvency:** **{da_lowest}** exhibits the lowest Debt-to-Total Assets ratio in 9M/2026 (**{da_9m[da_lowest]:.2f}%**), while **{de_lowest}** carries the lowest Debt-to-Equity ratio (**{de_9m[de_lowest]:.2f}%**). "
-            f"Across the peer group in 9M/2026, D/E ranges from **{min(de_9m.values()):.2f}%** to **{max(de_9m.values()):.2f}%**, and ICR stands at "
+            f"**Debt Structure & Solvency:** **{da_lowest}** exhibits the lowest Debt-to-Total Assets ratio in 9M/2026 (**{da_9m[da_lowest]:.1f}%**), while **{de_lowest}** carries the lowest Debt-to-Equity ratio (**{de_9m[de_lowest]:.1f}%**). "
+            f"Across the peer group in 9M/2026, D/E ranges from **{min(de_9m.values()):.1f}%** to **{max(de_9m.values()):.1f}%**, and ICR stands at "
             + ", ".join(f"**{t}**: {icr_9m[t]:,.2f}x" for t in tickers)
             + "."
         ),
@@ -340,62 +563,24 @@ def render_page() -> None:
     st.subheader(f"Section A – Industry Overview: {selected_industry}")
     st.caption(
         f"Worksheet: `{sheet_meta['sheet']}` | Companies: **{', '.join(tickers)}** | "
-        "Latest Reporting Period: **9M/2026 (Q1–Q3/2026 Cumulative, Unannualized)**"
+        "Latest Reporting Period: **9M/2026 (Q1–Q3/2026 Cumulative, Unannualized)** — "
+        "Units: Revenue & NPAT in **VND bn**; GPM, NPM & ROAE in **%**; Current Ratio in **x**."
     )
 
-    overview_kpis = [
-        ("Net Revenue", "VND bn"),
-        ("Net Profit After Tax", "VND bn"),
-        ("Gross Profit Margin (GPM, %)", "%"),
-        ("Net Profit Margin (NPM, %)", "%"),
-        ("Return on Average Equity (ROAE, %)", "%"),
-        ("Current Ratio (CR, x)", "x"),
-    ]
-
-    card_cols = st.columns(3)
+    card_cols = st.columns(3, gap="medium")
     for idx, ticker in enumerate(tickers):
         with card_cols[idx]:
-            with st.container(border=True):
-                is_holding = ticker == holding_ticker
-                weight_pct = APPROVED_WEIGHTS.get(ticker, 0.0) * 100.0
-                badge_html = (
-                    f"<span style='background-color:{colors[ticker]};color:#FFFFFF;"
-                    f"padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;'>"
-                    f"Portfolio Holding ({weight_pct:.1f}%)</span>"
-                    if is_holding
-                    else "<span style='background-color:#E2E8F0;color:#334155;"
-                    "padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600;'>"
-                    "Industry Peer</span>"
-                )
-                st.markdown(
-                    f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-                    f"<span style='font-size:20px;font-weight:700;color:{colors[ticker]};'>{ticker}</span>"
-                    f"{badge_html}</div>"
-                    f"<div style='font-size:13px;color:#475569;margin-bottom:6px;'>{company_names[ticker]}</div>"
-                    f"<div style='font-size:11px;color:#64748B;margin-bottom:8px;'>Latest Period: <b>9M/2026 (Q1–Q3)</b></div>",
-                    unsafe_allow_html=True,
-                )
-
-                # 2 rows x 3 mini-metrics per company card
-                for row_start in (0, 3):
-                    mini_cols = st.columns(3)
-                    for k_offset in range(3):
-                        m_label, m_unit = overview_kpis[row_start + k_offset]
-                        raw_v = _get_val(df_ind, m_label, ticker, "9M/2026")
-                        fmt_v = format_industry_metric_value(raw_v, m_unit)
-                        short_name = (
-                            m_label.replace("Gross Profit Margin (GPM, %)", "GPM")
-                            .replace("Net Profit Margin (NPM, %)", "NPM")
-                            .replace("Return on Average Equity (ROAE, %)", "ROAE")
-                            .replace("Current Ratio (CR, x)", "Current Ratio")
-                            .replace("Net Profit After Tax", "NPAT")
-                        )
-                        unit_tag = f" ({m_unit})" if m_unit == "VND bn" else ""
-                        with mini_cols[k_offset]:
-                            st.metric(
-                                label=f"{short_name}{unit_tag}",
-                                value=fmt_v,
-                            )
+            is_holding = ticker == holding_ticker
+            weight_pct = APPROVED_WEIGHTS.get(ticker, 0.0) * 100.0
+            card_html = _build_company_overview_card_html(
+                df_ind=df_ind,
+                ticker=ticker,
+                company_name=company_names[ticker],
+                accent_color=colors[ticker],
+                is_holding=is_holding,
+                weight_pct=weight_pct,
+            )
+            st.markdown(card_html, unsafe_allow_html=True)
 
     st.divider()
 
@@ -407,8 +592,8 @@ def render_page() -> None:
     with perf_ctrl_col1:
         perf_period = st.selectbox(
             "Select Reporting Period (Financial Scale)",
-            options=INDUSTRY_REPORTING_PERIODS,
-            index=len(INDUSTRY_REPORTING_PERIODS) - 1,
+            options=PERIOD_CATEGORIES,
+            index=len(PERIOD_CATEGORIES) - 1,
             key="s02_perf_period",
         )
     with perf_ctrl_col2:
@@ -475,14 +660,13 @@ def render_page() -> None:
             )
             st.plotly_chart(fig_c, use_container_width=True)
 
-    # Multi-period profitability comparison table (all 4 ratios x 3 companies)
     prof_table_rows = []
     for m_name, _ in prof_metrics:
         for t in tickers:
             r_obj: Dict[str, Any] = {"Profitability Ratio": m_name, "Company": t}
-            for p in INDUSTRY_REPORTING_PERIODS:
+            for p in PERIOD_CATEGORIES:
                 r_obj[p] = format_industry_metric_value(
-                    _get_val(df_ind, m_name, t, p), "%"
+                    _get_val(df_ind, m_name, t, p), "%", pct_decimals=1
                 )
             prof_table_rows.append(r_obj)
     st.dataframe(
@@ -501,8 +685,8 @@ def render_page() -> None:
     with solv_ctrl1:
         solv_period = st.selectbox(
             "Select Reporting Period (Liquidity & Solvency)",
-            options=INDUSTRY_REPORTING_PERIODS,
-            index=len(INDUSTRY_REPORTING_PERIODS) - 1,
+            options=PERIOD_CATEGORIES,
+            index=len(PERIOD_CATEGORIES) - 1,
             key="s02_solv_period",
         )
     with solv_ctrl2:
@@ -529,7 +713,6 @@ def render_page() -> None:
             use_container_width=True,
         )
     with d_row1[1]:
-        # Handle extreme ICR dispersion cleanly (e.g., BMP > 100,000x vs peers)
         icr_vals = [_get_val(df_ind, "Interest Coverage Ratio (ICR, x)", t, solv_period) for t in tickers]
         pos_icr = [v for v in icr_vals if pd.notna(v) and v > 0]
         use_log_icr = len(pos_icr) >= 2 and (max(pos_icr) / min(pos_icr) > 50)
@@ -600,8 +783,8 @@ def render_page() -> None:
     with val_ctrl1:
         val_period = st.selectbox(
             "Select Reporting Period (Valuation & Per-Share)",
-            options=INDUSTRY_REPORTING_PERIODS,
-            index=len(INDUSTRY_REPORTING_PERIODS) - 1,
+            options=PERIOD_CATEGORIES,
+            index=len(PERIOD_CATEGORIES) - 1,
             key="s02_val_period",
         )
     with val_ctrl2:
@@ -691,8 +874,8 @@ def render_page() -> None:
     with f_ctrl1:
         detail_period = st.selectbox(
             "Select Reporting Period (Full 18-Metric Matrix)",
-            options=INDUSTRY_REPORTING_PERIODS,
-            index=len(INDUSTRY_REPORTING_PERIODS) - 1,
+            options=PERIOD_CATEGORIES,
+            index=len(PERIOD_CATEGORIES) - 1,
             key="s02_detail_period",
         )
     with f_ctrl2:
@@ -721,7 +904,11 @@ def render_page() -> None:
                 best_val = max(valid_nums.values())
             else:
                 best_val = min(valid_nums.values())
-            winners = [t for t, v in valid_nums.items() if np.isclose(v, best_val, rtol=1e-9, atol=1e-9)]
+            winners = [
+                t
+                for t, v in valid_nums.items()
+                if np.isclose(v, best_val, rtol=1e-9, atol=1e-9)
+            ]
             if len(winners) == 1:
                 winner_ticker = winners[0]
 
@@ -737,7 +924,7 @@ def render_page() -> None:
             "_winner": winner_ticker,
         }
         for t in tickers:
-            d_row[t] = format_industry_metric_value(num_vals[t], unit)
+            d_row[t] = format_industry_metric_value(num_vals[t], unit, pct_decimals=1)
             r_row[t] = num_vals[t]
 
         disp_rows.append(d_row)
@@ -751,7 +938,9 @@ def render_page() -> None:
         win = df_raw_18.loc[row.name, "_winner"]
         if win and win in row.index:
             col_idx = list(row.index).index(win)
-            styles[col_idx] = "background-color: rgba(22, 163, 74, 0.16); font-weight: 700;"
+            styles[col_idx] = (
+                "background-color: rgba(22, 163, 74, 0.16); font-weight: 700;"
+            )
         return styles
 
     styled_18 = df_disp_18.style.apply(_highlight_strongest, axis=1)
