@@ -1,130 +1,207 @@
-"""Main Streamlit application entry point for Group 6 - Investment Portfolio Dashboard."""
+"""Main Streamlit entrypoint for Group 6 – MBA BUS520 Portfolio Dashboard."""
 
+import importlib
 import streamlit as st
 
-from data_loader import load_five_year_history
-from pages import (
-    page_01_client_profile,
-    page_02_market_company,
-    page_03_portfolio_optimization,
-    page_04_portfolio_monitoring,
+try:
+    import portfolio_config as _pc
+except ImportError:
+    _pc = None  # type: ignore[assignment]
+
+APPROVED_WEIGHTS = getattr(
+    _pc, "APPROVED_WEIGHTS", {"DHG": 0.587, "BMP": 0.232, "GMD": 0.181}
 )
-from portfolio_config import (
-    APPROVED_ALLOCATION_VND,
-    APPROVED_WEIGHTS,
-    INITIAL_CAPITAL_VND,
-    NAV_ITEMS,
-    PROJECT_NAME,
-    TICKERS,
-    format_pct,
-    format_vnd,
-    format_vnd_bn,
-)
-from ui_components import inject_custom_css, render_top_header_and_kpis
+INITIAL_CAPITAL_VND = getattr(_pc, "INITIAL_CAPITAL_VND", 5_000_000_000)
 
 
-def init_session_state(min_date, max_date) -> None:
-    """Initialize session state keys for navigation and date filtering."""
-    if "active_nav" not in st.session_state:
-        st.session_state["active_nav"] = NAV_ITEMS[0]
-    if "selected_date_range" not in st.session_state:
-        st.session_state["selected_date_range"] = (min_date, max_date)
+def inject_global_styles() -> None:
+    """Apply dashboard styling with preserved orange sidebar and scoped date-input CSS."""
+    st.markdown(
+        """
+        <style>
+        /* Orange Left Sidebar Theme */
+        [data-testid="stSidebar"] {
+            background: linear-gradient(180deg, #E65100 0%, #D84315 100%) !important;
+        }
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+        [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] span,
+        [data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
+        [data-testid="stSidebar"] [data-testid="stRadio"] label p {
+            color: #FFFFFF !important;
+        }
+
+        /* Approved Investment Capital Card in Sidebar */
+        .sidebar-capital-card {
+            background: rgba(255, 255, 255, 0.14);
+            border: 1px solid rgba(255, 255, 255, 0.28);
+            border-radius: 10px;
+            padding: 14px 16px;
+            margin-top: 12px;
+            margin-bottom: 12px;
+            color: #FFFFFF;
+        }
+        .sidebar-capital-title {
+            font-size: 0.78rem;
+            font-weight: 700;
+            letter-spacing: 0.05em;
+            text-transform: uppercase;
+            color: rgba(255, 255, 255, 0.90);
+            margin-bottom: 4px;
+        }
+        .sidebar-capital-amount {
+            font-size: 1.32rem;
+            font-weight: 800;
+            color: #FFFFFF;
+            margin-bottom: 6px;
+        }
+        .sidebar-capital-weights {
+            font-size: 0.80rem;
+            color: rgba(255, 255, 255, 0.95);
+            line-height: 1.45;
+        }
+
+        /* Scoped st.date_input DOM Fix (Sidebar & Main Content) */
+        [data-testid="stSidebar"] [data-testid="stDateInput"] [data-testid="stWidgetLabel"],
+        [data-testid="stSidebar"] [data-testid="stDateInput"] [data-testid="stWidgetLabel"] p,
+        [data-testid="stSidebar"] [data-testid="stDateInput"] label,
+        [data-testid="stSidebar"] [data-testid="stDateInput"] label p {
+            color: #FFFFFF !important;
+        }
+
+        [data-testid="stDateInput"] [data-baseweb="input"],
+        [data-testid="stDateInput"] [data-baseweb="base-input"],
+        [data-testid="stDateInput"] > div > div {
+            background-color: #FFFFFF !important;
+            border: 1px solid #D1D5DB !important;
+            border-radius: 8px !important;
+            box-shadow: none !important;
+        }
+
+        [data-testid="stDateInput"] [data-baseweb="input"]:hover,
+        [data-testid="stDateInput"] [data-baseweb="base-input"]:hover {
+            border-color: #9CA3AF !important;
+        }
+
+        [data-testid="stDateInput"] [data-baseweb="input"]:focus-within,
+        [data-testid="stDateInput"] [data-baseweb="base-input"]:focus-within {
+            border-color: #E65100 !important;
+            box-shadow: 0 0 0 2px rgba(230, 81, 0, 0.16) !important;
+        }
+
+        [data-testid="stDateInput"] [data-baseweb="input"] input,
+        [data-testid="stDateInput"] [data-baseweb="base-input"] input,
+        [data-testid="stDateInput"] input {
+            background-color: #FFFFFF !important;
+            color: #252525 !important;
+            -webkit-text-fill-color: #252525 !important;
+            caret-color: #252525 !important;
+            color-scheme: light !important;
+            font-weight: 500 !important;
+        }
+
+        [data-testid="stDateInput"] input::placeholder,
+        [data-testid="stDateInput"] input::-webkit-input-placeholder {
+            color: #6B7280 !important;
+            -webkit-text-fill-color: #6B7280 !important;
+            opacity: 1 !important;
+        }
+
+        [data-testid="stDateInput"] [data-baseweb="input"] svg,
+        [data-testid="stDateInput"] [data-baseweb="base-input"] svg,
+        [data-testid="stDateInput"] svg,
+        [data-testid="stDateInput"] svg path {
+            color: #4B5563 !important;
+            fill: #4B5563 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
-def render_sidebar(min_date, max_date) -> str:
-    """Render the Terracotta sidebar with conditional portfolio panels."""
-    with st.sidebar:
-        st.markdown(f"## {PROJECT_NAME}")
-        st.caption("Moderate-Risk Vietnam Equity Strategy")
-        st.markdown("---")
-
-        st.markdown("**NAVIGATION**")
-        selected_nav = st.radio(
-            label="Navigation Menu",
-            options=NAV_ITEMS,
-            key="active_nav",
-            label_visibility="collapsed",
-        )
-
-        # Show APPROVED INVESTMENT CAPITAL & stock breakdown only on Sections 02, 03, and 04
-        if selected_nav != NAV_ITEMS[0]:
-            st.markdown("---")
-            st.markdown("**APPROVED INVESTMENT CAPITAL**")
-            alloc_lines = "<br>".join(
-                [
-                    f"• <b>{t}</b>: {format_pct(APPROVED_WEIGHTS[t])} ({format_vnd_bn(APPROVED_ALLOCATION_VND[t])})"
-                    for t in TICKERS
-                ]
-            )
-            st.markdown(
-                f"""
-                <div class="sidebar-cap-box">
-                    <div style="font-size:0.76rem; opacity:0.88; text-transform:uppercase; letter-spacing:0.04em;">
-                        Total Mandate Capital
-                    </div>
-                    <div style="font-size:1.12rem; font-weight:700; margin:0.15rem 0 0.45rem 0;">
-                        {format_vnd(INITIAL_CAPITAL_VND)}
-                    </div>
-                    <div style="line-height:1.55;">
-                        {alloc_lines}
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-            st.markdown("---")
-            st.markdown("**HISTORICAL DATE RANGE**")
-            picked_dates = st.date_input(
-                label="Filter Historical Sample",
-                value=st.session_state["selected_date_range"],
-                min_value=min_date,
-                max_value=max_date,
-                label_visibility="collapsed",
-            )
-            if isinstance(picked_dates, tuple) and len(picked_dates) == 2:
-                st.session_state["selected_date_range"] = picked_dates
-
-        st.markdown("---")
-        st.caption("Data Sources: Read-only Excel workbooks (unmodified).")
-
-    return selected_nav
+def _render_section_module(candidate_modules: list[str]) -> None:
+    """Import and execute the requested section module without altering other sections."""
+    last_err: Exception | None = None
+    for mod_name in candidate_modules:
+        try:
+            mod = importlib.import_module(mod_name)
+            for fn_name in ("render_page", "render", "main", "show"):
+                fn = getattr(mod, fn_name, None)
+                if callable(fn):
+                    fn()
+                    return
+        except ModuleNotFoundError as exc:
+            last_err = exc
+            continue
+    if last_err is not None:
+        raise last_err
 
 
 def main() -> None:
-    """Configure page settings, load cached metadata, and route active view."""
     st.set_page_config(
-        page_title=PROJECT_NAME,
+        page_title="MBA BUS520 | Group 6 Portfolio Dashboard",
         page_icon="📊",
         layout="wide",
         initial_sidebar_state="expanded",
     )
+    inject_global_styles()
 
-    inject_custom_css()
+    sections = {
+        "01. Executive Summary": [
+            "pages.page_01_executive_summary",
+            "pages.section_01",
+            "page_01_executive_summary",
+        ],
+        "02. Industry & Peer Analysis": [
+            "pages.page_02_industry_analysis",
+            "pages.page_02_peer_comparison",
+            "pages.section_02",
+        ],
+        "03. Portfolio Optimization": [
+            "pages.page_03_portfolio_optimization",
+            "pages.section_03",
+            "page_03_portfolio_optimization",
+        ],
+        "04. Performance & Risk Monitoring": [
+            "pages.page_04_performance_monitoring",
+            "pages.page_04_risk_monitoring",
+            "pages.section_04",
+        ],
+    }
 
-    # Load 5-year date bounds for sidebar date filter initialization
-    _, meta_5y = load_five_year_history()
-    min_date = meta_5y["start_date"].date()
-    max_date = meta_5y["end_date"].date()
+    with st.sidebar:
+        st.markdown("## MBA BUS520 • Group 6")
+        st.caption("Vietnam Equity Portfolio Management Dashboard")
+        st.markdown("---")
 
-    init_session_state(min_date, max_date)
-    active_page = render_sidebar(min_date, max_date)
+        selected_section = st.radio(
+            "Dashboard Navigation",
+            options=list(sections.keys()),
+            index=2,
+            key="main_nav_section",
+        )
 
-    # Render top header & KPI row:
-    # - Section 01 (Client Profile): 4 balanced mandate KPI cards (no Investment Universe)
-    # - Sections 02, 03, 04: 5 KPI cards including Investment Universe (DHG, BMP, GMD)
-    is_client_profile = active_page == NAV_ITEMS[0]
-    render_top_header_and_kpis(include_universe=not is_client_profile)
+        st.markdown("---")
+        cap_bn = INITIAL_CAPITAL_VND / 1e9
+        w_dhg = APPROVED_WEIGHTS["DHG"] * 100.0
+        w_bmp = APPROVED_WEIGHTS["BMP"] * 100.0
+        w_gmd = APPROVED_WEIGHTS["GMD"] * 100.0
+        st.markdown(
+            f"""
+            <div class="sidebar-capital-card">
+                <div class="sidebar-capital-title">Approved Investment Capital</div>
+                <div class="sidebar-capital-amount">VND {cap_bn:,.2f} Billion</div>
+                <div class="sidebar-capital-weights">
+                    <strong>Approved Benchmark Weights:</strong><br/>
+                    DHG {w_dhg:.1f}% &bull; BMP {w_bmp:.1f}% &bull; GMD {w_gmd:.1f}%<br/>
+                    Horizon: 5 Years &bull; Hurdle: 11.0%
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
-    # Route to modular page view
-    if active_page == NAV_ITEMS[0]:
-        page_01_client_profile.render()
-    elif active_page == NAV_ITEMS[1]:
-        page_02_market_company.render()
-    elif active_page == NAV_ITEMS[2]:
-        page_03_portfolio_optimization.render()
-    elif active_page == NAV_ITEMS[3]:
-        page_04_portfolio_monitoring.render()
+    _render_section_module(sections[selected_section])
 
 
 if __name__ == "__main__":
