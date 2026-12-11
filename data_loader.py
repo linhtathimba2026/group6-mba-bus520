@@ -6,7 +6,8 @@ Portfolio calculations enforce the workbook's approved allocation
 """
 
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
 import numpy as np
 import openpyxl
@@ -217,6 +218,12 @@ INDUSTRY_METRIC_CATALOG: List[Dict[str, str]] = [
     },
 ]
 
+WORKBOOK_STEP31_CANDIDATES: List[str] = [
+    "Step 3.1 Main comparison.xlsx",
+    "Step 3.1 Main comparison (1).xlsx",
+    "Step 3.1 Main Comparison.xlsx",
+]
+
 WORKBOOK_44B_CANDIDATES: List[str] = [
     "4.4B CHÂU ĐÃ LÀM LẠI.xlsx",
     "4.4B CHÂU GỘP SHEET.xlsx",
@@ -283,6 +290,309 @@ def _find_row_containing(
     raise ValueError(
         f"Could not locate '{target_text}' in column {col_idx} of '{ws.title}'."
     )
+
+
+def _canonical_period(raw_val: Any) -> Optional[str]:
+    """Normalize a cell header into one of INDUSTRY_REPORTING_PERIODS if applicable."""
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        yr = int(round(float(raw_val)))
+        if str(yr) in INDUSTRY_REPORTING_PERIODS:
+            return str(yr)
+        return None
+    s = re.sub(r"\s+", "", str(raw_val).strip()).upper()
+    s_no_fy = s.removeprefix("FY")
+    if s_no_fy in {"2021", "2022", "2023", "2024", "2025"}:
+        return s_no_fy
+    if s in {"9M/2026", "9M2026", "9M-2026", "9M/26", "9M26"}:
+        return "9M/2026"
+    return None
+
+
+def _norm_metric_key(text: str) -> str:
+    """Normalize metric names for resilient matching across Excel formatting variations."""
+    s = unicodedata.normalize("NFC", str(text)).strip().lower()
+    s = re.sub(r"^\d+\.\s*", "", s)
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _match_catalog_item(cell_text: Any) -> Optional[Dict[str, str]]:
+    """Match an Excel row label to its INDUSTRY_METRIC_CATALOG entry."""
+    if cell_text is None or isinstance(cell_text, (int, float)):
+        return None
+    raw_str = unicodedata.normalize("NFC", str(cell_text)).strip()
+    if not raw_str:
+        return None
+    norm_cell = _norm_metric_key(raw_str)
+    norm_cell_no_paren = re.sub(r"\s*\([^)]*\)", "", norm_cell).strip()
+
+    for item in INDUSTRY_METRIC_CATALOG:
+        xl_norm = _norm_metric_key(item["excel_metric"])
+        lbl_norm = _norm_metric_key(item["label"])
+        xl_no_paren = re.sub(r"\s*\([^)]*\)", "", xl_norm).strip()
+        if norm_cell in {xl_norm, lbl_norm} or (
+            norm_cell_no_paren and norm_cell_no_paren == xl_no_paren
+        ):
+            return item
+    return None
+
+
+def _detect_ticker_in_text(
+    cell_val: Any, tickers: List[str], company_names: Dict[str, str]
+) -> Optional[str]:
+    """Detect if a cell identifies one of the industry's companies by ticker or name."""
+    if cell_val is None or isinstance(cell_val, (int, float)):
+        return None
+    s = unicodedata.normalize("NFC", str(cell_val)).strip()
+    if not s:
+        return None
+    s_upper = s.upper()
+    for t in tickers:
+        if re.search(rf"\b{re.escape(t)}\b", s_upper):
+            return t
+    s_low = s.lower()
+    for t, cname in company_names.items():
+        if cname.lower() in s_low or s_low in cname.lower() and len(s_low) >= 6:
+            return t
+    return None
+
+
+def _parse_industry_sheet(
+    ws: Any, tickers: List[str], company_names: Dict[str, str]
+) -> pd.DataFrame:
+    """Parse an industry sheet supporting horizontal, vertical, and sub-row Excel layouts."""
+    max_r = ws.max_row
+    max_c = ws.max_column
+    grid: List[List[Any]] = [
+        [ws.cell(r, c).value for c in range(1, max_c + 1)]
+        for r in range(1, max_r + 1)
+    ]
+
+    # Locate all rows containing reporting period headers
+    header_blocks_by_row: Dict[int, List[Dict[str, Any]]] = {}
+    for r_idx, row in enumerate(grid):
+        period_cols: List[Tuple[int, str]] = []
+        for c_idx, val in enumerate(row):
+            cp = _canonical_period(val)
+            if cp is not None:
+                period_cols.append((c_idx, cp))
+        if len(period_cols) >= 3:
+            blocks: List[Dict[str, Any]] = []
+            cur_map: Dict[str, int] = {}
+            cur_cols: List[int] = []
+            for c_idx, cp in period_cols:
+                if cp in cur_map:
+                    blocks.append(
+                        {
+                            "cols": cur_map,
+                            "min_col": min(cur_cols),
+                            "max_col": max(cur_cols),
+                        }
+                    )
+                    cur_map = {}
+                    cur_cols = []
+                cur_map[cp] = c_idx
+                cur_cols.append(c_idx)
+            if cur_map:
+                blocks.append(
+                    {
+                        "cols": cur_map,
+                        "min_col": min(cur_cols),
+                        "max_col": max(cur_cols),
+                    }
+                )
+            header_blocks_by_row[r_idx] = blocks
+
+    # Store extracted values: {(ticker, label): {period: float}}
+    extracted: Dict[Tuple[str, str], Dict[str, float]] = {
+        (t, item["label"]): {p: np.nan for p in INDUSTRY_REPORTING_PERIODS}
+        for t in tickers
+        for item in INDUSTRY_METRIC_CATALOG
+    }
+
+    sorted_header_rows = sorted(header_blocks_by_row.keys())
+    if sorted_header_rows:
+        # Check if any header row has multiple horizontal company blocks (wide side-by-side)
+        wide_rows = [
+            r for r in sorted_header_rows if len(header_blocks_by_row[r]) >= 2
+        ]
+        if wide_rows:
+            h_row = wide_rows[0]
+            blocks = header_blocks_by_row[h_row]
+            block_tickers: List[str] = []
+            for b_idx, blk in enumerate(blocks):
+                found_t: Optional[str] = None
+                for scan_r in range(max(0, h_row - 3), h_row + 1):
+                    for scan_c in range(
+                        max(0, blk["min_col"] - 1),
+                        min(max_c, blk["max_col"] + 1),
+                    ):
+                        found_t = _detect_ticker_in_text(
+                            grid[scan_r][scan_c], tickers, company_names
+                        )
+                        if found_t:
+                            break
+                    if found_t:
+                        break
+                if not found_t and b_idx < len(tickers):
+                    found_t = tickers[b_idx]
+                block_tickers.append(found_t or "")
+
+            for r_idx in range(h_row + 1, max_r):
+                row = grid[r_idx]
+                for b_idx, blk in enumerate(blocks):
+                    t = block_tickers[b_idx]
+                    if t not in tickers:
+                        continue
+                    # Look for metric label in columns immediately left of this block or Col A/B
+                    label_candidates = list(
+                        range(max(0, blk["min_col"] - 2), blk["min_col"])
+                    ) + [0, 1]
+                    cat_item = None
+                    for lc in label_candidates:
+                        if lc < len(row):
+                            cat_item = _match_catalog_item(row[lc])
+                            if cat_item is not None:
+                                break
+                    if cat_item is None:
+                        continue
+                    for p, c_idx in blk["cols"].items():
+                        num = pd.to_numeric(row[c_idx], errors="coerce")
+                        if pd.notna(num):
+                            extracted[(t, cat_item["label"])][p] = float(num)
+        else:
+            # Vertical layout: either 1 header row with company sections/column, or 3 stacked headers
+            active_cols: Dict[str, int] = header_blocks_by_row[sorted_header_rows[0]][0][
+                "cols"
+            ]
+            first_period_col = min(active_cols.values())
+            current_ticker: Optional[str] = None
+            pending_metric: Optional[Dict[str, str]] = None
+
+            for r_idx in range(sorted_header_rows[0], max_r):
+                if r_idx in header_blocks_by_row:
+                    blk = header_blocks_by_row[r_idx][0]
+                    active_cols = blk["cols"]
+                    first_period_col = min(active_cols.values())
+                    # Check rows directly above this header for a company banner
+                    for back_r in range(max(0, r_idx - 2), r_idx + 1):
+                        for c_idx in range(0, min(max_c, first_period_col + 2)):
+                            det = _detect_ticker_in_text(
+                                grid[back_r][c_idx], tickers, company_names
+                            )
+                            if det:
+                                current_ticker = det
+                                break
+                    continue
+
+                row = grid[r_idx]
+                left_cells = row[:first_period_col]
+
+                row_ticker: Optional[str] = None
+                row_metric: Optional[Dict[str, str]] = None
+                for cell in left_cells:
+                    if row_metric is None:
+                        m_hit = _match_catalog_item(cell)
+                        if m_hit is not None:
+                            row_metric = m_hit
+                            continue
+                    if row_ticker is None:
+                        t_hit = _detect_ticker_in_text(cell, tickers, company_names)
+                        if t_hit is not None:
+                            row_ticker = t_hit
+
+                has_numeric = any(
+                    pd.notna(pd.to_numeric(row[c], errors="coerce"))
+                    for c in active_cols.values()
+                    if c < len(row)
+                )
+
+                if row_metric is not None and not has_numeric:
+                    # Metric group header row followed by 3 ticker sub-rows
+                    pending_metric = row_metric
+                    continue
+
+                if row_ticker is not None and not has_numeric and row_metric is None:
+                    # Company section banner row
+                    current_ticker = row_ticker
+                    pending_metric = None
+                    continue
+
+                target_ticker = row_ticker or current_ticker
+                target_metric = row_metric or (
+                    pending_metric if row_ticker is not None else None
+                )
+
+                if target_ticker in tickers and target_metric is not None and has_numeric:
+                    for p, c_idx in active_cols.items():
+                        if c_idx < len(row):
+                            num = pd.to_numeric(row[c_idx], errors="coerce")
+                            if pd.notna(num):
+                                extracted[(target_ticker, target_metric["label"])][p] = (
+                                    float(num)
+                                )
+
+    records: List[Dict[str, Any]] = []
+    for item in INDUSTRY_METRIC_CATALOG:
+        for t in tickers:
+            rec: Dict[str, Any] = {
+                "Group": item["group"],
+                "Metric": item["label"],
+                "Excel_Metric": item["excel_metric"],
+                "Unit": item["unit"],
+                "Direction": item["direction"],
+                "Ticker": t,
+                "Company": company_names.get(t, t),
+            }
+            rec.update(extracted[(t, item["label"])])
+            records.append(rec)
+
+    return pd.DataFrame(records)
+
+
+@st.cache_data(show_spinner=False)
+def load_industry_comparison() -> Dict[str, Any]:
+    """Load 'Step 3.1 Main comparison.xlsx' across all 3 industry peer sheets."""
+    path = _resolve_workbook(WORKBOOK_STEP31_CANDIDATES)
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+
+    by_industry: Dict[str, pd.DataFrame] = {}
+    sheet_meta: Dict[str, Dict[str, str]] = {}
+
+    for industry_name, cfg in INDUSTRY_COMPANIES.items():
+        expected_sheet = cfg["sheet"]
+        if expected_sheet in wb.sheetnames:
+            actual_sheet = expected_sheet
+        else:
+            norm_target = expected_sheet.replace(" ", "").lower()
+            matches = [
+                s
+                for s in wb.sheetnames
+                if s.replace(" ", "").lower() == norm_target
+            ]
+            actual_sheet = matches[0] if matches else wb.sheetnames[0]
+
+        ws = wb[actual_sheet]
+        tickers = cfg["tickers"]
+        company_names = cfg["company_names"]
+
+        by_industry[industry_name] = _parse_industry_sheet(
+            ws, tickers=tickers, company_names=company_names
+        )
+        sheet_meta[industry_name] = {
+            "sheet": actual_sheet,
+            "tickers": ", ".join(tickers),
+        }
+
+    wb.close()
+
+    return {
+        "source_file": path.name,
+        "by_industry": by_industry,
+        "sheet_meta": sheet_meta,
+    }
 
 
 @st.cache_data(show_spinner=False)
@@ -822,7 +1132,6 @@ def _compute_analytical_efficient_frontier(
     mu_vec: np.ndarray, cov_mat: np.ndarray, n_grid: int = 80
 ) -> pd.DataFrame:
     """Compute long-only (w >= 0, sum(w) = 1) 3-asset Efficient Frontier curve."""
-    # Dense simplex grid + exact pair edges for smooth lower-volatility envelope
     steps = np.linspace(0.0, 1.0, n_grid + 1)
     candidates: List[np.ndarray] = []
     for w0 in steps:
@@ -934,7 +1243,9 @@ def load_markowitz_frontier() -> Dict[str, Any]:
 
         sim_records.append(
             {
-                "Portfolio_ID": float(port_id) if isinstance(port_id, (int, float)) else 0.0,
+                "Portfolio_ID": (
+                    float(port_id) if isinstance(port_id, (int, float)) else 0.0
+                ),
                 "w_DHG": float(w_arr[0]),
                 "w_BMP": float(w_arr[1]),
                 "w_GMD": float(w_arr[2]),
