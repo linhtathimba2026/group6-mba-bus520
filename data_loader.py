@@ -6,7 +6,7 @@ across every dashboard page without modifying any source workbook.
 """
 
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Tuple
 import unicodedata
 import numpy as np
 import openpyxl
@@ -27,6 +27,208 @@ TRADING_DAYS_PER_YEAR = getattr(_pc, "TRADING_DAYS_PER_YEAR", 252)
 STOP_LOSS_THRESHOLDS = getattr(
     _pc, "STOP_LOSS_THRESHOLDS", {"DHG": -0.10, "BMP": -0.10, "GMD": -0.15}
 )
+
+INDUSTRY_REPORTING_PERIODS: List[str] = [
+    "2021",
+    "2022",
+    "2023",
+    "2024",
+    "2025",
+    "9M/2026",
+]
+
+INDUSTRY_COMPANIES: Dict[str, Dict[str, Any]] = {
+    "Healthcare & Pharmaceuticals": {
+        "sheet": "DHG-TRA-IMP",
+        "tickers": ["DHG", "TRA", "IMP"],
+        "company_names": {
+            "DHG": "DHG Pharmaceutical JSC",
+            "TRA": "Traphaco JSC",
+            "IMP": "Imexpharm Corp.",
+        },
+        "colors": {
+            "DHG": "#1B4F72",
+            "TRA": "#2E86C1",
+            "IMP": "#16A085",
+        },
+        "portfolio_holding": "DHG",
+    },
+    "Construction Materials": {
+        "sheet": "BMP-HT1-VGC",
+        "tickers": ["BMP", "HT1", "VGC"],
+        "company_names": {
+            "BMP": "Binh Minh Plastics JSC",
+            "HT1": "Vicem Ha Tien Cement JSC",
+            "VGC": "Viglacera Corp. - JSC",
+        },
+        "colors": {
+            "BMP": "#1B4F72",
+            "HT1": "#D68910",
+            "VGC": "#117864",
+        },
+        "portfolio_holding": "BMP",
+    },
+    "Logistics & Port Operations": {
+        "sheet": "GMD-VSC-PDN",
+        "tickers": ["GMD", "VSC", "PDN"],
+        "company_names": {
+            "GMD": "Gemadept Corp.",
+            "VSC": "Vietnam Container Shipping JSC",
+            "PDN": "Dong Nai Port JSC",
+        },
+        "colors": {
+            "GMD": "#1B4F72",
+            "VSC": "#8E44AD",
+            "PDN": "#1E8449",
+        },
+        "portfolio_holding": "GMD",
+    },
+}
+
+INDUSTRY_METRIC_CATALOG: List[Dict[str, str]] = [
+    {
+        "group": "A. Financial Figures (VND billion)",
+        "excel_metric": "Net revenue",
+        "label": "Net Revenue",
+        "unit": "VND bn",
+        "direction": "higher",
+    },
+    {
+        "group": "A. Financial Figures (VND billion)",
+        "excel_metric": "Gross profit",
+        "label": "Gross Profit",
+        "unit": "VND bn",
+        "direction": "higher",
+    },
+    {
+        "group": "A. Financial Figures (VND billion)",
+        "excel_metric": "Net profit after tax",
+        "label": "Net Profit After Tax",
+        "unit": "VND bn",
+        "direction": "higher",
+    },
+    {
+        "group": "A. Financial Figures (VND billion)",
+        "excel_metric": "Total assets",
+        "label": "Total Assets",
+        "unit": "VND bn",
+        "direction": "neutral",
+    },
+    {
+        "group": "A. Financial Figures (VND billion)",
+        "excel_metric": "Total liabilities",
+        "label": "Total Liabilities",
+        "unit": "VND bn",
+        "direction": "neutral",
+    },
+    {
+        "group": "A. Financial Figures (VND billion)",
+        "excel_metric": "Owners' equity",
+        "label": "Owners' Equity",
+        "unit": "VND bn",
+        "direction": "neutral",
+    },
+    {
+        "group": "B. Profitability Ratios",
+        "excel_metric": "1. Gross Profit Margin (GPM, %)",
+        "label": "Gross Profit Margin (GPM, %)",
+        "unit": "%",
+        "direction": "higher",
+    },
+    {
+        "group": "B. Profitability Ratios",
+        "excel_metric": "2. Net Profit Margin (NPM, %)",
+        "label": "Net Profit Margin (NPM, %)",
+        "unit": "%",
+        "direction": "higher",
+    },
+    {
+        "group": "B. Profitability Ratios",
+        "excel_metric": "3. Return on Average Equity (ROAE, %)",
+        "label": "Return on Average Equity (ROAE, %)",
+        "unit": "%",
+        "direction": "higher",
+    },
+    {
+        "group": "B. Profitability Ratios",
+        "excel_metric": "4. Return on Average Assets (ROAA, %)",
+        "label": "Return on Average Assets (ROAA, %)",
+        "unit": "%",
+        "direction": "higher",
+    },
+    {
+        "group": "C. Liquidity Ratios",
+        "excel_metric": "5. Current Ratio (CR, x)",
+        "label": "Current Ratio (CR, x)",
+        "unit": "x",
+        "direction": "higher",
+    },
+    {
+        "group": "D. Solvency Ratios",
+        "excel_metric": "6. Interest Coverage Ratio (ICR, x)",
+        "label": "Interest Coverage Ratio (ICR, x)",
+        "unit": "x",
+        "direction": "higher",
+    },
+    {
+        "group": "D. Solvency Ratios",
+        "excel_metric": "7. Debt-to-Total Assets Ratio (D/A, %)",
+        "label": "Debt-to-Total Assets Ratio (D/A, %)",
+        "unit": "%",
+        "direction": "lower",
+    },
+    {
+        "group": "D. Solvency Ratios",
+        "excel_metric": "8. Debt-to-Equity Ratio (D/E, %)",
+        "label": "Debt-to-Equity Ratio (D/E, %)",
+        "unit": "%",
+        "direction": "lower",
+    },
+    {
+        "group": "E. Market Valuation & Per-Share Indicators",
+        "excel_metric": "9. Price-to-Earnings Ratio (P/E, x)",
+        "label": "Price-to-Earnings Ratio (P/E, x)",
+        "unit": "x",
+        "direction": "neutral",
+    },
+    {
+        "group": "E. Market Valuation & Per-Share Indicators",
+        "excel_metric": "10. Price-to-Book Value Ratio (P/B, x)",
+        "label": "Price-to-Book Value Ratio (P/B, x)",
+        "unit": "x",
+        "direction": "neutral",
+    },
+    {
+        "group": "E. Market Valuation & Per-Share Indicators",
+        "excel_metric": "11. Earnings per Share (EPS, VND, trailing 4 quarters)",
+        "label": "Earnings per Share (EPS, VND)",
+        "unit": "VND",
+        "direction": "higher",
+    },
+    {
+        "group": "E. Market Valuation & Per-Share Indicators",
+        "excel_metric": "12. Book Value per Share (BVPS, VND)",
+        "label": "Book Value per Share (BVPS, VND)",
+        "unit": "VND",
+        "direction": "higher",
+    },
+]
+
+
+def format_industry_metric_value(val: Any, unit: str) -> str:
+    """Format an Excel metric value cleanly according to its unit without fabricating data."""
+    if val is None or pd.isna(val):
+        return "N/A"
+    num = float(val)
+    if unit == "VND bn":
+        return f"{num:,.0f}" if abs(num - round(num)) < 1e-6 else f"{num:,.1f}"
+    if unit == "%":
+        return f"{num:,.2f}%"
+    if unit == "x":
+        return f"{num:,.2f}x"
+    if unit == "VND":
+        return f"{num:,.0f}" if abs(num - round(num)) < 1e-4 else f"{num:,.2f}"
+    return f"{num:,.2f}"
 
 
 def _resolve_workbook(candidates: list[str]) -> Path:
@@ -310,113 +512,142 @@ def load_markowitz_frontier() -> Dict[str, Any]:
     }
 
 
-def _to_numeric_or_nan(val: Any) -> float:
-    """Convert raw Excel cell to float or np.nan without estimating missing data."""
-    if pd.isna(val) or str(val).strip() in {"", "–", "-", "n/a", "N/A", "Missing data"}:
-        return np.nan
-    try:
-        return float(val)
-    except (ValueError, TypeError):
-        return np.nan
-
-
-def _format_fundamental_cell(num_val: float, metric_name: str) -> str:
-    """Format numeric metric values cleanly; missing values always render as N/A."""
-    if pd.isna(num_val):
-        return "N/A"
-    pct_metrics = {
-        "Gross margin",
-        "Net margin",
-        "ROE",
-        "ROA",
-        "Revenue CAGR 2021–2025",
-        "Net income CAGR 2021–2025",
+def _parse_industry_worksheet(
+    ws: Any,
+    industry_name: str,
+    sheet_name: str,
+    ordered_tickers: List[str],
+) -> Tuple[pd.DataFrame, Dict[str, str]]:
+    """Parse one industry comparison sheet dynamically without hardcoded row indices."""
+    catalog_by_excel = {
+        item["excel_metric"].strip().lower(): item
+        for item in INDUSTRY_METRIC_CATALOG
     }
-    if metric_name in pct_metrics:
-        return f"{num_val * 100:.1f}%"
-    if metric_name == "Free cash flow (FCF), VND bn":
-        return f"{num_val:,.2f}"
-    return f"{num_val:,.2f}x"
+    tickers_set = set(ordered_tickers)
+    title_text = ""
+    note_text = ""
+    period_cols = list(INDUSTRY_REPORTING_PERIODS)
+    current_excel_group = ""
+    current_metric_raw = ""
+    raw_records: List[Dict[str, Any]] = []
+
+    for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+        c0 = str(row[0]).strip() if row[0] is not None else ""
+        if not c0:
+            continue
+
+        if r_idx == 1:
+            title_text = c0
+            continue
+        if r_idx == 2:
+            note_text = c0
+            continue
+
+        if len(row) > 1 and str(row[1]).strip() == "2021":
+            current_excel_group = c0
+            period_cols = [
+                str(cell).strip()
+                for cell in row[1 : 1 + len(INDUSTRY_REPORTING_PERIODS)]
+                if cell is not None
+            ]
+            continue
+
+        if c0 not in tickers_set and all(
+            cell is None for cell in row[1 : 1 + len(period_cols)]
+        ):
+            current_metric_raw = c0
+            continue
+
+        if c0 in tickers_set and current_metric_raw:
+            meta = catalog_by_excel.get(current_metric_raw.lower())
+            if meta is None:
+                continue
+            rec: Dict[str, Any] = {
+                "Industry": industry_name,
+                "Sheet": sheet_name,
+                "Group": meta["group"],
+                "Excel_Group": current_excel_group,
+                "Excel_Metric": meta["excel_metric"],
+                "Metric": meta["label"],
+                "Unit": meta["unit"],
+                "Direction": meta["direction"],
+                "Ticker": c0,
+            }
+            for idx, period in enumerate(period_cols):
+                raw_val = row[idx + 1] if (idx + 1) < len(row) else None
+                try:
+                    rec[period] = float(raw_val) if raw_val is not None else np.nan
+                except (TypeError, ValueError):
+                    rec[period] = np.nan
+            raw_records.append(rec)
+
+    df_sheet = pd.DataFrame(raw_records)
+    if df_sheet.empty:
+        raise ValueError(
+            f"No financial records parsed from worksheet '{sheet_name}'."
+        )
+
+    metric_order = [item["label"] for item in INDUSTRY_METRIC_CATALOG]
+    df_sheet["Metric"] = pd.Categorical(
+        df_sheet["Metric"], categories=metric_order, ordered=True
+    )
+    df_sheet["Ticker"] = pd.Categorical(
+        df_sheet["Ticker"], categories=ordered_tickers, ordered=True
+    )
+    df_sheet = df_sheet.sort_values(["Metric", "Ticker"]).reset_index(drop=True)
+    df_sheet["Metric"] = df_sheet["Metric"].astype(str)
+    df_sheet["Ticker"] = df_sheet["Ticker"].astype(str)
+
+    meta_info = {
+        "title": title_text,
+        "note": note_text,
+        "sheet": sheet_name,
+    }
+    return df_sheet, meta_info
+
+
+@st.cache_data(show_spinner=False)
+def load_industry_comparison() -> Dict[str, Any]:
+    """Load all 3 industry comparison sheets from Step 3.1 Main comparison.xlsx."""
+    path = _resolve_workbook(["Step 3.1 Main comparison.xlsx"])
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+
+    by_industry: Dict[str, pd.DataFrame] = {}
+    sheet_meta: Dict[str, Dict[str, str]] = {}
+    all_frames: List[pd.DataFrame] = []
+
+    for industry_name, cfg in INDUSTRY_COMPANIES.items():
+        sheet_name = cfg["sheet"]
+        if sheet_name not in wb.sheetnames:
+            wb.close()
+            raise KeyError(
+                f"Expected worksheet '{sheet_name}' not found in '{path.name}'. "
+                f"Available sheets: {wb.sheetnames}"
+            )
+        df_ind, meta = _parse_industry_worksheet(
+            ws=wb[sheet_name],
+            industry_name=industry_name,
+            sheet_name=sheet_name,
+            ordered_tickers=cfg["tickers"],
+        )
+        by_industry[industry_name] = df_ind
+        sheet_meta[industry_name] = meta
+        all_frames.append(df_ind)
+
+    wb.close()
+    df_all = pd.concat(all_frames, ignore_index=True)
+
+    return {
+        "source_file": path.name,
+        "periods": list(INDUSTRY_REPORTING_PERIODS),
+        "industries": list(INDUSTRY_COMPANIES.keys()),
+        "by_industry": by_industry,
+        "sheet_meta": sheet_meta,
+        "df_all": df_all,
+    }
 
 
 @st.cache_data(show_spinner=False)
 def load_fundamental_comparison() -> Dict[str, Any]:
-    """Load all four worksheets from BMP_DNP_TDH_Comparison.xlsx strictly read-only."""
-    path = _resolve_workbook(["BMP_DNP_TDH_Comparison.xlsx"])
-
-    df_raw = pd.read_excel(path, sheet_name="Main Comparison", header=None)
-    df_main = df_raw.iloc[5:17, :12].copy()
-    df_main.columns = [
-        "Group",
-        "Metric",
-        "Formula",
-        "Better_When",
-        "BMP_FY2025_raw",
-        "DNP_FY2025_raw",
-        "TDH_FY2025_raw",
-        "BMP_9M2026_raw",
-        "DNP_9M2026_raw",
-        "TDH_9M2026_raw",
-        "FY2025_Leader_raw",
-        "9M2026_Leader_raw",
-    ]
-    df_main = df_main.dropna(subset=["Metric"]).reset_index(drop=True)
-
-    raw_cols = [
-        "BMP_FY2025_raw",
-        "DNP_FY2025_raw",
-        "TDH_FY2025_raw",
-        "BMP_9M2026_raw",
-        "DNP_9M2026_raw",
-        "TDH_9M2026_raw",
-    ]
-    for col in raw_cols:
-        num_col = col.replace("_raw", "_num")
-        disp_col = col.replace("_raw", "")
-        df_main[num_col] = df_main[col].map(_to_numeric_or_nan)
-        df_main[disp_col] = [
-            _format_fundamental_cell(v, m)
-            for v, m in zip(df_main[num_col], df_main["Metric"])
-        ]
-
-    def _fmt_leader(val: Any) -> str:
-        if pd.isna(val) or str(val).strip() in {"", "–", "-", "Missing data", "n/a", "N/A"}:
-            return "N/A"
-        return str(val).strip()
-
-    df_main["FY2025_Leader"] = df_main["FY2025_Leader_raw"].map(_fmt_leader)
-    df_main["9M2026_Leader"] = df_main["9M2026_Leader_raw"].map(_fmt_leader)
-
-    df_inp_raw = pd.read_excel(path, sheet_name="Inputs", header=None)
-
-    def _parse_company_inputs(start_row: int, ticker: str) -> pd.DataFrame:
-        blk = df_inp_raw.iloc[start_row : start_row + 17, :7].copy()
-        blk.columns = ["Item", "2021", "2022", "2023", "2024", "2025", "9M 2026"]
-        blk = blk.dropna(subset=["Item"]).reset_index(drop=True)
-        blk["Ticker"] = ticker
-        for yr in ["2021", "2022", "2023", "2024", "2025", "9M 2026"]:
-            blk[yr] = pd.to_numeric(blk[yr], errors="coerce")
-        return blk
-
-    df_inputs = pd.concat(
-        [
-            _parse_company_inputs(5, "BMP"),
-            _parse_company_inputs(26, "DNP"),
-            _parse_company_inputs(47, "TDH"),
-        ],
-        ignore_index=True,
-    )
-
-    df_trends = pd.read_excel(path, sheet_name="Trends 2021-9M2026", header=3)
-    df_trends = df_trends.dropna(subset=["Metric", "Ticker"]).reset_index(drop=True)
-
-    df_notes = pd.read_excel(path, sheet_name="Notes & Caveats", header=None)
-    notes_list = [str(x).strip() for x in df_notes[0].dropna().tolist()]
-
-    return {
-        "source_file": path.name,
-        "df_main": df_main,
-        "df_inputs": df_inputs,
-        "df_trends": df_trends,
-        "notes": notes_list,
-    }
+    """Backward-compatible alias returning the Step 3.1 industry comparison dataset."""
+    return load_industry_comparison()
