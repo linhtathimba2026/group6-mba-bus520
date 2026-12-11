@@ -215,15 +215,15 @@ INDUSTRY_METRIC_CATALOG: List[Dict[str, str]] = [
 ]
 
 
-def format_industry_metric_value(val: Any, unit: str) -> str:
-    """Format an Excel metric value cleanly according to its unit without fabricating data."""
+def format_industry_metric_value(val: Any, unit: str, pct_decimals: int = 1) -> str:
+    """Format an Excel metric value cleanly according to its unit without altering raw data."""
     if val is None or pd.isna(val):
         return "N/A"
     num = float(val)
     if unit == "VND bn":
         return f"{num:,.0f}" if abs(num - round(num)) < 1e-6 else f"{num:,.1f}"
     if unit == "%":
-        return f"{num:,.2f}%"
+        return f"{num:,.{pct_decimals}f}%"
     if unit == "x":
         return f"{num:,.2f}x"
     if unit == "VND":
@@ -445,13 +445,18 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
 
 @st.cache_data(show_spinner=False)
 def load_markowitz_frontier() -> Dict[str, Any]:
-    """Load Monte Carlo efficient frontier portfolios and covariance inputs."""
-    path = _resolve_workbook(["DHG_BMP_GMD_Markowitz_PV (1).xlsx"])
+    """Load Monte Carlo efficient frontier portfolios, covariance, and valuation inputs."""
+    path = _resolve_workbook(
+        ["DHG_BMP_GMD_Markowitz_PV.xlsx", "DHG_BMP_GMD_Markowitz_PV (1).xlsx"]
+    )
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     ws = wb["Efficient Frontier"]
 
     mu_vec = np.array(
         [ws["M3"].value, ws["N3"].value, ws["O3"].value], dtype=float
+    )
+    daily_std_vec = np.array(
+        [ws["M4"].value, ws["N4"].value, ws["O4"].value], dtype=float
     )
     cov_mat = np.array(
         [
@@ -462,8 +467,15 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         dtype=float,
     )
 
+    init_cap_bn = float(ws["W3"].value) if ws["W3"].value is not None else 5.0
+    horizon_yrs = int(ws["W4"].value) if ws["W4"].value is not None else 5
+    req_return = float(ws["W5"].value) if ws["W5"].value is not None else 0.11
+    trading_days = 252
+
     sim_records = []
-    for row in ws.iter_rows(min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True):
+    for row in ws.iter_rows(
+        min_row=15, max_row=ws.max_row, min_col=12, max_col=21, values_only=True
+    ):
         port_id, _, _, _, w_dhg, w_bmp, w_gmd, port_std, port_er, pv_11 = row
         if port_id is not None and w_dhg is not None and port_std is not None:
             sim_records.append(
@@ -473,6 +485,7 @@ def load_markowitz_frontier() -> Dict[str, Any]:
                     "Weight_BMP": float(w_bmp),
                     "Weight_GMD": float(w_gmd),
                     "Volatility": float(port_std),
+                    "Variance": float(port_std) ** 2,
                     "Expected_Return": float(port_er),
                     "PV_at_11pct_Bn": float(pv_11),
                 }
@@ -480,34 +493,39 @@ def load_markowitz_frontier() -> Dict[str, Any]:
     wb.close()
 
     df_sim = pd.DataFrame(sim_records)
-    df_sim["Sharpe_Proxy"] = (
-        df_sim["Expected_Return"] - RISK_FREE_RATE_ANNUAL
-    ) / df_sim["Volatility"]
-
     min_var_row = df_sim.loc[df_sim["Volatility"].idxmin()].to_dict()
-    max_sharpe_row = df_sim.loc[df_sim["Sharpe_Proxy"].idxmax()].to_dict()
 
     w_approved = np.array([APPROVED_WEIGHTS[t] for t in TICKERS], dtype=float)
     approved_er = float(w_approved @ mu_vec)
-    approved_vol = float(np.sqrt(w_approved @ cov_mat @ w_approved * TRADING_DAYS_PER_YEAR))
-    approved_pv_bn = (
-        (INITIAL_CAPITAL_VND / 1e9)
-        * ((1.0 + approved_er) / (1.0 + TARGET_ANNUAL_RETURN)) ** HORIZON_YEARS
-    )
-    approved_sharpe = (approved_er - RISK_FREE_RATE_ANNUAL) / approved_vol
+    approved_daily_var = float(w_approved @ cov_mat @ w_approved)
+    approved_ann_var = approved_daily_var * trading_days
+    approved_vol = float(np.sqrt(approved_ann_var))
+    approved_pv_bn = init_cap_bn * ((1.0 + approved_er) / (1.0 + req_return)) ** horizon_yrs
+    approved_fv_bn = init_cap_bn * ((1.0 + approved_er) ** horizon_yrs)
 
     return {
         "source_file": path.name,
+        "sheet_name": "Efficient Frontier",
+        "trading_days": trading_days,
+        "initial_capital_bn": init_cap_bn,
+        "horizon_years": horizon_yrs,
+        "required_return": req_return,
         "asset_expected_returns": dict(zip(TICKERS, mu_vec.tolist())),
+        "asset_daily_std": dict(zip(TICKERS, daily_std_vec.tolist())),
+        "asset_annual_std": dict(
+            zip(TICKERS, (daily_std_vec * np.sqrt(trading_days)).tolist())
+        ),
         "cov_matrix_daily": cov_mat,
         "df_sim": df_sim,
         "min_var_ref": min_var_row,
-        "max_sharpe_ref": max_sharpe_row,
+        "approved_weights": dict(APPROVED_WEIGHTS),
         "approved_metrics": {
             "Expected_Return": approved_er,
+            "Daily_Variance": approved_daily_var,
+            "Annual_Variance": approved_ann_var,
             "Volatility": approved_vol,
             "PV_at_11pct_Bn": approved_pv_bn,
-            "Sharpe_Proxy": approved_sharpe,
+            "FV_at_Horizon_Bn": approved_fv_bn,
         },
     }
 
