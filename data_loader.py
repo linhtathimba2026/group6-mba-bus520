@@ -230,15 +230,15 @@ WORKBOOK_STEP31_CANDIDATES: List[str] = [
 ]
 
 WORKBOOK_44B_CANDIDATES: List[str] = [
-    "4.4B CHÂU ĐÃ LÀM LẠI(1).xlsx",
+    "4.4B CHÂU ĐÃ LÀM LẠI.xlsx",
     "4.4B CHÂU ĐÃ LÀM LẠI.xlsx",
     "4.4B CHÂU GỘP SHEET.xlsx",
     "4.4B - 4 RATIOS (CHÂU).xlsx",
 ]
 
 WORKBOOK_LINH_CANDIDATES: List[str] = [
-    "LINH - STEP 4 UPDATE (3).xlsx",
-    "LINH - STEP 4 UPDATE (2).xlsx",
+    "LINH - STEP 4 UPDATE .xlsx",
+    "LINH - STEP 4 UPDATE .xlsx",
     "LINH - STEP 4 UPDATE .xlsx",
     "LINH - STEP 4 UPDATE.xlsx",
 ]
@@ -655,7 +655,7 @@ def load_industry_comparison() -> Dict[str, Any]:
 
 @st.cache_data(show_spinner=False)
 def load_44b_ratios_and_periods() -> Dict[str, Any]:
-    """Load 4.4B CHÂU ĐÃ LÀM LẠI(1).xlsx (sheet '4.4B') and compute exact workbook ratios."""
+    """Load 4.4B CHÂU ĐÃ LÀM LẠI.xlsx (sheet '4.4B') and compute exact workbook ratios."""
     path = _resolve_workbook(WORKBOOK_44B_CANDIDATES)
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     try:
