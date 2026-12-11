@@ -66,7 +66,7 @@ RATIO_EXPLANATIONS: dict[str, str] = {
     "Treynor Ratio": "Measures excess return relative to market risk.",
 }
 
-PERIOD_LABEL_SHORT = "Short-Term Simulation (28 Daily Observations)"
+PERIOD_LABEL_LIVE = "Live Simulation Period (26 Oct – 04 Dec 2026)"
 PERIOD_LABEL_HIST = "5-Year Historical Reference"
 
 
@@ -388,7 +388,6 @@ def style_financial_dataframe(
 ):
     """Apply consistent conditional formatting across Section 04 tables."""
     clean_df = sanitize_dataframe_labels(df)
-    # Replace Python None / string 'None' with NaN so formatters render '—'
     clean_df = clean_df.replace({None: np.nan, "None": np.nan, "nan": np.nan})
     styler = clean_df.style
 
@@ -450,7 +449,7 @@ def _norm_token(s: Any) -> str:
 
 
 def _pick_key(mapping: dict[str, Any], candidates: list[str], default: Any = None) -> Any:
-    """Flexible key lookup supporting exact match, case-insensitive match, and normalized match."""
+    """Flexible key lookup supporting exact, case-insensitive, and normalized matches."""
     if not isinstance(mapping, dict):
         return default
     lower_lookup = {str(k).strip().lower(): v for k, v in mapping.items()}
@@ -466,7 +465,6 @@ def _pick_key(mapping: dict[str, Any], candidates: list[str], default: Any = Non
         if nc in norm_lookup and norm_lookup[nc] is not None:
             return norm_lookup[nc]
 
-    # Substring fallback on normalized keys
     for cand in candidates:
         nc = _norm_token(cand)
         if len(nc) < 4:
@@ -505,7 +503,7 @@ def _pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
 
 
 def _all_dataframes(context: dict[str, Any]) -> list[tuple[str, pd.DataFrame]]:
-    """Collect every non-empty DataFrame anywhere in `context` (excluding internal cached Excel objects)."""
+    """Collect every non-empty DataFrame anywhere in `context` (excluding internal cached/period raw tables)."""
     found: list[tuple[str, pd.DataFrame]] = []
     visited: set[int] = set()
 
@@ -692,7 +690,6 @@ def render_section_a_overview(context: dict[str, Any], df_weekly: pd.DataFrame) 
         ["excess_return", "Relative Performance", "Active Return", "Outperformance", "Alpha vs Benchmark"],
     )
 
-    # Derive missing headline KPIs strictly from existing df_weekly series
     if not df_weekly.empty:
         port_val_col = _pick_col(df_weekly, ["Adjusted Value", "Portfolio Value", "portfolio_value", "NAV", "Equity Value"])
         port_ret_col = _pick_col(
@@ -764,7 +761,6 @@ def render_section_a_overview(context: dict[str, Any], df_weekly: pd.DataFrame) 
             conditional=True,
         )
 
-    # Weekly Cumulative Return Trajectory Chart
     if not df_weekly.empty:
         date_col = _pick_col(df_weekly, ["Date", "Week", "date", "week", "Period"])
         p_col = _pick_col(
@@ -988,7 +984,6 @@ def render_section_d_stop_loss(context: dict[str, Any], used_paths: set[str]) ->
     else:
         st.dataframe(sanitize_dataframe_labels(df_sl), use_container_width=True, hide_index=True)
 
-    # Retain technical stop-loss buffers, weight drift, and volatility calibration inside collapsed expander
     with st.expander("View Detailed Stop-Loss Calculation", expanded=False):
         st.caption("Technical stop-loss buffers, equity weight drift, and volatility calibration parameters.")
         tech_signed = _detect_signed_columns(df_sl)
@@ -1012,150 +1007,267 @@ def render_section_d_stop_loss(context: dict[str, Any], used_paths: set[str]) ->
 # ==============================================================================
 # 9. SECTION E – SIMPLIFIED RISK-ADJUSTED PERFORMANCE RATIOS
 # ==============================================================================
-def _friendly_period_name(raw_key: Any) -> str:
-    """Translate internal period identifiers (`sim`, `pre`, `28d`, `5y`) into clear investor labels."""
-    s = str(raw_key).strip().lower()
-    if any(k in s for k in ("sim", "28", "short", "monitor", "daily", "actual")):
-        return PERIOD_LABEL_SHORT
-    if any(k in s for k in ("pre", "5y", "5-y", "5_y", "five", "hist", "benchmark_5y", "prior")):
-        return PERIOD_LABEL_HIST
-    return sanitize_ui_text(raw_key, PERIOD_LABEL_SHORT)
-
-
-def _extract_period_metrics_map(context: dict[str, Any], used_paths: set[str]) -> dict[str, dict[str, Any]]:
+def _build_period_datasets(context: dict[str, Any]) -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
     """
-    Parse `load_44b_ratios_and_periods()` output cleanly without exposing internal keys
-    like `df_sim`, `df_pre`, `metrics`, or `xl_cached`.
+    Extract the two evaluation-period DataFrames (`df_sim` and `df_pre`) and the
+    associated `metrics` parameter dictionary from `load_44b_ratios_and_periods()`.
     """
     ratios_raw = context.get("_ratios_raw")
-    metrics_obj = None
+    df_sim: pd.DataFrame | None = None
+    df_pre: pd.DataFrame | None = None
+    metrics_meta: dict[str, Any] = {}
 
     if isinstance(ratios_raw, dict):
-        metrics_obj = ratios_raw.get("metrics")
-        if metrics_obj is None:
-            # Check if period dicts live directly inside ratios_raw (excluding df_sim, df_pre, xl_cached)
-            filtered = {
-                k: v
-                for k, v in ratios_raw.items()
-                if k not in {"df_sim", "df_pre", "xl_cached"} and not str(k).startswith("_")
-            }
-            if filtered:
-                metrics_obj = filtered
-    elif isinstance(ratios_raw, pd.DataFrame):
-        metrics_obj = ratios_raw
+        if isinstance(ratios_raw.get("df_sim"), pd.DataFrame):
+            df_sim = ratios_raw["df_sim"]
+        if isinstance(ratios_raw.get("df_pre"), pd.DataFrame):
+            df_pre = ratios_raw["df_pre"]
+        if isinstance(ratios_raw.get("metrics"), dict):
+            metrics_meta = dict(ratios_raw["metrics"])
 
-    if metrics_obj is None:
-        metrics_obj = _pick_key(context, ["metrics", "risk_ratios", "df_risk_ratios", "ratios", "performance_ratios"])
+    if df_sim is None and isinstance(context.get("df_sim"), pd.DataFrame):
+        df_sim = context["df_sim"]
+    if df_pre is None and isinstance(context.get("df_pre"), pd.DataFrame):
+        df_pre = context["df_pre"]
+    if not metrics_meta and isinstance(context.get("metrics"), dict):
+        metrics_meta = dict(context["metrics"])
 
-    period_map: dict[str, dict[str, Any]] = {}
+    period_dfs: dict[str, pd.DataFrame] = {}
+    if isinstance(df_sim, pd.DataFrame) and not df_sim.empty:
+        period_dfs[PERIOD_LABEL_LIVE] = df_sim
+    if isinstance(df_pre, pd.DataFrame) and not df_pre.empty:
+        period_dfs[PERIOD_LABEL_HIST] = df_pre
 
-    # Case 1: `metrics_obj` is a dict
-    if isinstance(metrics_obj, dict):
-        # 1A: Nested dict keyed by period (e.g., {"sim": {...}, "pre": {...}} or {"28D": {...}, "5Y": {...}})
-        nested_subdicts = {
-            k: v
-            for k, v in metrics_obj.items()
-            if isinstance(v, (dict, pd.DataFrame)) and k not in {"xl_cached", "df_sim", "df_pre"}
-        }
-        if nested_subdicts:
-            for raw_p, payload in nested_subdicts.items():
-                label = _friendly_period_name(raw_p)
-                if isinstance(payload, dict):
-                    period_map[label] = payload
-                elif isinstance(payload, pd.DataFrame) and not payload.empty:
-                    period_map[label] = payload.iloc[0].to_dict()
-            if period_map:
-                return period_map
+    return period_dfs, metrics_meta
 
-        # 1B: Flat dict containing period-suffixed or period-prefixed keys (e.g., `sharpe_sim` & `sharpe_pre`)
-        sim_bucket: dict[str, Any] = {}
-        pre_bucket: dict[str, Any] = {}
-        shared_bucket: dict[str, Any] = {}
 
-        for k, v in metrics_obj.items():
-            kl = str(k).lower()
-            if re.search(r"(?:^|_)(?:sim|28d|short|monitor)(?:$|_)", kl):
-                base_k = re.sub(r"(?:^|_)(?:sim|28d|short|monitor)(?:$|_)", "_", kl).strip("_")
-                sim_bucket[base_k] = v
-                sim_bucket[k] = v
-            elif re.search(r"(?:^|_)(?:pre|5y|hist|prior)(?:$|_)", kl):
-                base_k = re.sub(r"(?:^|_)(?:pre|5y|hist|prior)(?:$|_)", "_", kl).strip("_")
-                pre_bucket[base_k] = v
-                pre_bucket[k] = v
+def _fallback_compute_performance_ratios(
+    df: pd.DataFrame,
+    metrics_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Fallback ratio calculation using the selected period's DataFrame (`df_sim` or `df_pre`)
+    and workbook `metrics` parameters if `data_loader.compute_performance_ratios` is absent.
+    """
+    if df is None or df.empty:
+        return {}
+
+    weights = metrics_meta.get("weights") if isinstance(metrics_meta.get("weights"), dict) else {}
+    rf = _to_float(_pick_key(metrics_meta, ["rf", "risk_free_rate", "Rf", "RF", "annual_rf"]))
+    if rf is None:
+        rf = 0.0
+    ann_factor = _to_float(_pick_key(metrics_meta, ["periods_per_year", "trading_days", "ann_factor"])) or 252.0
+
+    # Identify portfolio return series
+    port_col = _pick_col(df, ["Portfolio", "Portfolio Return", "port_ret", "rp", "Return_P", "Portfolio_Return"])
+    if port_col is not None:
+        rp = pd.to_numeric(df[port_col], errors="coerce")
+    elif weights:
+        rp = pd.Series(0.0, index=df.index, dtype=float)
+        matched_any = False
+        for ticker, w in weights.items():
+            w_val = _to_float(w)
+            t_col = _pick_col(df, [str(ticker), f"{ticker}_ret", f"{ticker} Return"])
+            if w_val is not None and t_col is not None:
+                rp = rp + w_val * pd.to_numeric(df[t_col], errors="coerce")
+                matched_any = True
+        if not matched_any:
+            return {}
+    else:
+        return {}
+
+    # Identify benchmark return series
+    bench_col = _pick_col(
+        df,
+        ["VNINDEX", "VN-Index", "Benchmark", "Benchmark Return", "bench_ret", "rm", "rb", "VNINDEX Return"],
+    )
+    if bench_col is None:
+        return {}
+    rb = pd.to_numeric(df[bench_col], errors="coerce")
+
+    valid = pd.DataFrame({"rp": rp, "rb": rb}).dropna()
+    n_obs = int(len(valid))
+    if n_obs < 2:
+        return {"Observation Count": n_obs, "Risk-Free Rate": rf}
+
+    rp_s = valid["rp"]
+    rb_s = valid["rb"]
+    active_s = rp_s - rb_s
+
+    mean_p_ann = float(rp_s.mean() * ann_factor)
+    mean_b_ann = float(rb_s.mean() * ann_factor)
+    vol_p = float(rp_s.std(ddof=1) * np.sqrt(ann_factor))
+    vol_b = float(rb_s.std(ddof=1) * np.sqrt(ann_factor))
+    te = float(active_s.std(ddof=1) * np.sqrt(ann_factor))
+
+    var_b = float(rb_s.var(ddof=1))
+    cov_pb = float(rp_s.cov(rb_s))
+    beta = (cov_pb / var_b) if var_b > ZERO_TOL else np.nan
+
+    sharpe = ((mean_p_ann - rf) / vol_p) if vol_p > ZERO_TOL else np.nan
+    treynor = ((mean_p_ann - rf) / beta) if (not np.isnan(beta) and abs(beta) > ZERO_TOL) else np.nan
+    jensen_alpha = (
+        (mean_p_ann - (rf + beta * (mean_b_ann - rf))) if not np.isnan(beta) else np.nan
+    )
+    info_ratio = ((mean_p_ann - mean_b_ann) / te) if te > ZERO_TOL else np.nan
+
+    return {
+        "Sharpe Ratio": sharpe,
+        "Jensen's Alpha": jensen_alpha,
+        "Information Ratio": info_ratio,
+        "Treynor Ratio": treynor,
+        "Portfolio Beta": beta,
+        "Annualized Portfolio Volatility": vol_p,
+        "Benchmark Volatility": vol_b,
+        "Tracking Error": te,
+        "Risk-Free Rate": rf,
+        "Observation Count": n_obs,
+    }
+
+
+def _normalize_ratio_output(raw_res: Any) -> dict[str, Any]:
+    """Convert any dict, tuple, or DataFrame returned by `compute_performance_ratios()` into a flat dict."""
+    if raw_res is None:
+        return {}
+    if isinstance(raw_res, dict):
+        out: dict[str, Any] = {}
+        for k, v in raw_res.items():
+            if isinstance(v, dict):
+                out.update(v)
             else:
-                shared_bucket[k] = v
-
-        if sim_bucket or pre_bucket:
-            if sim_bucket:
-                period_map[PERIOD_LABEL_SHORT] = {**shared_bucket, **sim_bucket}
-            if pre_bucket:
-                period_map[PERIOD_LABEL_HIST] = {**shared_bucket, **pre_bucket}
-            return period_map
-
-        # 1C: Single-period flat dict
-        if metrics_obj:
-            return {PERIOD_LABEL_SHORT: metrics_obj}
-
-    # Case 2: `metrics_obj` is a DataFrame
-    if isinstance(metrics_obj, pd.DataFrame) and not metrics_obj.empty:
-        # 2A: Metric names in column 0, evaluation periods in columns 1..N
-        first_col_text = " ".join(str(x).lower() for x in metrics_obj.iloc[:, 0].dropna().tolist())
-        if "sharpe" in first_col_text and ("treynor" in first_col_text or "jensen" in first_col_text):
-            metric_col = metrics_obj.columns[0]
-            period_cols = [
-                c
-                for c in metrics_obj.columns[1:]
-                if not any(skip in str(c).lower() for skip in ("formula", "note", "desc", "interpretation", "unit"))
-            ]
-            for p_col in period_cols:
-                label = _friendly_period_name(p_col)
-                m_dict: dict[str, Any] = {}
-                for _, row in metrics_obj.iterrows():
-                    m_name = str(row[metric_col]).strip()
-                    if m_name and m_name.lower() != "nan":
-                        m_dict[m_name] = row[p_col]
-                if m_dict:
-                    period_map[label] = m_dict
-            if period_map:
-                return period_map
-
-        # 2B: Rows are evaluation periods, columns are metrics
-        period_col = _pick_col(metrics_obj, ["Period", "Evaluation Period", "Window", "Horizon", "Timeframe"])
-        if period_col:
-            for _, row in metrics_obj.iterrows():
-                raw_p = row[period_col]
-                if pd.notna(raw_p):
-                    period_map[_friendly_period_name(raw_p)] = row.to_dict()
-            if period_map:
-                return period_map
-
-        return {PERIOD_LABEL_SHORT: metrics_obj.iloc[0].to_dict()}
-
-    return {PERIOD_LABEL_SHORT: context}
+                out[k] = v
+        return out
+    if isinstance(raw_res, (tuple, list)):
+        merged: dict[str, Any] = {}
+        for item in raw_res:
+            merged.update(_normalize_ratio_output(item))
+        return merged
+    if isinstance(raw_res, pd.DataFrame) and not raw_res.empty:
+        if raw_res.shape[1] >= 2 and raw_res.iloc[:, 0].dtype == object:
+            return {
+                str(r[raw_res.columns[0]]).strip(): r[raw_res.columns[1]]
+                for _, r in raw_res.iterrows()
+                if pd.notna(r[raw_res.columns[0]])
+            }
+        return raw_res.iloc[0].to_dict()
+    return {}
 
 
-def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) -> None:
+def _compute_ratios_for_period(
+    selected_label: str,
+    selected_df: pd.DataFrame | None,
+    metrics_meta: dict[str, Any],
+    context: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Pass the selected evaluation period's DataFrame (`df_sim` or `df_pre`) and workbook
+    `metrics` metadata into `data_loader.compute_performance_ratios()` and return all metrics.
+    """
+    result: dict[str, Any] = {}
+
+    # 1. Include any period-specific precomputed sub-dict if `load_section04_data()` provided one
+    period_tag = "sim" if selected_label == PERIOD_LABEL_LIVE else "pre"
+    for candidate_key in (
+        f"ratios_{period_tag}",
+        f"{period_tag}_ratios",
+        f"metrics_{period_tag}",
+        f"{period_tag}_metrics",
+    ):
+        sub = context.get(candidate_key) or metrics_meta.get(candidate_key)
+        if isinstance(sub, dict):
+            result.update(sub)
+
+    # 2. Invoke `data_loader.compute_performance_ratios` with the selected period DataFrame
+    if selected_df is not None and not selected_df.empty:
+        weights = metrics_meta.get("weights")
+        rf = _to_float(_pick_key(metrics_meta, ["rf", "risk_free_rate", "Rf", "RF", "annual_rf"]))
+        ann_factor = _to_float(_pick_key(metrics_meta, ["periods_per_year", "trading_days", "ann_factor"]))
+
+        if hasattr(data_loader, "compute_performance_ratios") and callable(
+            data_loader.compute_performance_ratios
+        ):
+            fn = data_loader.compute_performance_ratios
+            sig = inspect.signature(fn)
+            pos_args: list[Any] = []
+            kwargs: dict[str, Any] = {}
+
+            df_assigned = False
+            for idx, (param_name, param) in enumerate(sig.parameters.items()):
+                if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                    continue
+
+                p_low = param_name.lower()
+                val_to_pass: Any = inspect.Parameter.empty
+
+                if not df_assigned and (
+                    idx == 0
+                    or any(tok in p_low for tok in ("df", "data", "return", "series", "period"))
+                ):
+                    val_to_pass = selected_df
+                    df_assigned = True
+                elif "metric" in p_low or "meta" in p_low or "param" in p_low or "config" in p_low:
+                    val_to_pass = metrics_meta
+                elif "weight" in p_low or p_low == "w":
+                    if weights is not None:
+                        val_to_pass = weights
+                elif p_low in {"rf", "r_f", "risk_free_rate", "risk_free", "annual_rf"}:
+                    if rf is not None:
+                        val_to_pass = rf
+                elif any(tok in p_low for tok in ("trading", "period_per", "periods_per", "ann", "freq")):
+                    if ann_factor is not None:
+                        val_to_pass = ann_factor
+                elif param_name in metrics_meta and metrics_meta[param_name] is not None:
+                    val_to_pass = metrics_meta[param_name]
+
+                if val_to_pass is not inspect.Parameter.empty:
+                    if param.kind == inspect.Parameter.POSITIONAL_ONLY:
+                        pos_args.append(val_to_pass)
+                    else:
+                        kwargs[param_name] = val_to_pass
+
+            raw_computed = fn(*pos_args, **kwargs)
+            result.update(_normalize_ratio_output(raw_computed))
+
+        # 3. Fallback calculation only if `compute_performance_ratios` did not populate ratios
+        if _pick_key(result, ["Sharpe Ratio", "sharpe_ratio", "sharpe"]) is None:
+            result.update(_fallback_compute_performance_ratios(selected_df, metrics_meta))
+
+        # Ensure Observation Count reflects the active DataFrame if not already returned
+        if _pick_key(result, ["Observation Count", "observation_count", "n_obs", "obs_count", "count", "N"]) is None:
+            result["Observation Count"] = len(selected_df.dropna(how="all"))
+
+    # 4. Inherit shared workbook scalar metadata (e.g., Risk-Free Rate) if not duplicated per period
+    for k, v in metrics_meta.items():
+        if not isinstance(v, (dict, pd.DataFrame)) and k not in result:
+            result[k] = v
+
+    return result
+
+
+def render_section_e_risk_ratios(context: dict[str, Any]) -> None:
     render_section_header(
         "E. Risk-Adjusted Performance Ratios",
         "Evaluation Period: 28 Daily Return Observations | Data as of: 04 Dec 2026",
     )
 
-    period_map = _extract_period_metrics_map(context, used_paths)
-    period_options = list(period_map.keys())
+    period_dfs, metrics_meta = _build_period_datasets(context)
+    period_options = list(period_dfs.keys()) if period_dfs else [PERIOD_LABEL_LIVE, PERIOD_LABEL_HIST]
 
     if len(period_options) > 1:
         selected_period = st.radio(
             "Select Evaluation Period",
             options=period_options,
+            index=0,
             horizontal=True,
-            key="s04_eval_period_selector_clean",
+            key="s04_eval_period_selector_v3",
         )
     else:
         selected_period = period_options[0]
 
-    active_metrics = period_map.get(selected_period, {})
+    selected_df = period_dfs.get(selected_period)
+    active_metrics = _compute_ratios_for_period(selected_period, selected_df, metrics_meta, context)
 
-    # Clear indicator identifying the active evaluation period (short-term simulation vs. 5-year historical)
+    # Clear indicator identifying the active evaluation window
     st.markdown(
         f'<div class="s04-period-badge">Active Evaluation Window: {html.escape(selected_period)}</div>',
         unsafe_allow_html=True,
@@ -1163,7 +1275,7 @@ def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) 
 
     ratio_configs = [
         ("Sharpe Ratio", ["Sharpe Ratio", "sharpe_ratio", "sharpe", "Sharpe"], "{:+.2f}"),
-        ("Jensen's Alpha", ["Jensen's Alpha", "Jensens Alpha", "jensen_alpha", "alpha", "Alpha"], "{:+.2%}"),
+        ("Jensen's Alpha", ["Jensen's Alpha", "Jensens Alpha", "jensen_alpha", "jensens_alpha", "alpha", "Alpha"], "{:+.2%}"),
         ("Information Ratio", ["Information Ratio", "information_ratio", "info_ratio", "ir", "IR"], "{:+.2f}"),
         ("Treynor Ratio", ["Treynor Ratio", "treynor_ratio", "treynor", "Treynor"], "{:+.2f}"),
     ]
@@ -1171,8 +1283,6 @@ def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) 
     cols = st.columns(4, gap="medium")
     for col, (display_name, candidates, fmt) in zip(cols, ratio_configs):
         val = _pick_key(active_metrics, candidates)
-        if val is None:
-            val = _pick_key(context, candidates)
         with col:
             render_kpi_card(
                 label=display_name,
@@ -1183,16 +1293,18 @@ def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) 
             )
 
     # Compact secondary information row for supporting metrics
-    beta_val = _to_float(_pick_key(active_metrics, ["Portfolio Beta", "Beta", "portfolio_beta", "beta"]))
+    beta_val = _to_float(_pick_key(active_metrics, ["Portfolio Beta", "portfolio_beta", "beta", "Beta", "beta_p"]))
     port_vol = _to_float(
         _pick_key(
             active_metrics,
             [
                 "Annualized Portfolio Volatility",
                 "Portfolio Volatility",
+                "annualized_portfolio_volatility",
                 "portfolio_volatility",
                 "port_vol",
                 "ann_port_vol",
+                "vol_p",
                 "sigma_p",
             ],
         )
@@ -1204,8 +1316,11 @@ def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) 
                 "Benchmark Volatility",
                 "Annualized Benchmark Volatility",
                 "benchmark_volatility",
+                "annualized_benchmark_volatility",
                 "bench_vol",
                 "ann_bench_vol",
+                "vol_b",
+                "vol_m",
                 "sigma_b",
                 "sigma_m",
             ],
@@ -1214,14 +1329,22 @@ def render_section_e_risk_ratios(context: dict[str, Any], used_paths: set[str]) 
     te_val = _to_float(
         _pick_key(
             active_metrics,
-            ["Tracking Error", "Annualized Tracking Error", "tracking_error", "te", "ann_te"],
+            [
+                "Tracking Error",
+                "Annualized Tracking Error",
+                "tracking_error",
+                "annualized_tracking_error",
+                "te",
+                "TE",
+                "ann_te",
+            ],
         )
     )
-    rf_val = _to_float(_pick_key(active_metrics, ["Risk-Free Rate", "Rf", "risk_free_rate", "rf"]))
+    rf_val = _to_float(_pick_key(active_metrics, ["Risk-Free Rate", "risk_free_rate", "rf", "Rf", "RF", "annual_rf"]))
     obs_val = _to_float(
         _pick_key(
             active_metrics,
-            ["Observation Count", "Observations", "N", "obs_count", "n_obs", "count", "days"],
+            ["Observation Count", "observation_count", "observations", "Observations", "n_obs", "obs_count", "count", "N"],
         )
     )
 
@@ -1320,7 +1443,7 @@ def render_page() -> None:
     render_section_b_holdings(context, used_paths)
     render_section_c_benchmark(context, df_weekly, used_paths)
     render_section_d_stop_loss(context, used_paths)
-    render_section_e_risk_ratios(context, used_paths)
+    render_section_e_risk_ratios(context)
     render_section_f_scenarios(context, used_paths)
 
 
