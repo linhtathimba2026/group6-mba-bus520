@@ -39,11 +39,7 @@ def _resolve_workbook(candidates: list[str]) -> Path:
 
 @st.cache_data(show_spinner=False)
 def load_five_year_history() -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Load 5-year daily prices & returns (Oct 2021 - Oct 2026) from 4.4B workbook.
-
-    Applies APPROVED_WEIGHTS (58.7% / 23.2% / 18.1%) consistently to compute
-    portfolio daily returns, active returns, and Base-100 wealth indices.
-    """
+    """Load 5-year daily prices & returns (Oct 2021 - Oct 2026) from 4.4B workbook."""
     path = _resolve_workbook(
         ["4.4B CHÂU GỘP SHEET.xlsx", "4.4B - 4 RATIOS (CHÂU).xlsx"]
     )
@@ -71,7 +67,6 @@ def load_five_year_history() -> Tuple[pd.DataFrame, Dict[str, Any]]:
     df = df.dropna(subset=["Date", "VN-Index", "DHG", "BMP", "GMD"]).sort_values("Date")
     df = df.reset_index(drop=True)
 
-    # Recompute returns cleanly from prices and enforce centralized APPROVED_WEIGHTS
     df["r_VNIndex"] = df["VN-Index"].pct_change()
     for t in TICKERS:
         df[f"r_{t}"] = df[t].pct_change()
@@ -81,7 +76,6 @@ def load_five_year_history() -> Tuple[pd.DataFrame, Dict[str, Any]]:
     )
     df["Active_Return"] = df["r_Portfolio"] - df["r_VNIndex"]
 
-    # Base-100 cumulative index series
     df["Portfolio_100"] = 100.0 * (1.0 + df["r_Portfolio"].fillna(0.0)).cumprod()
     df["VNIndex_100"] = 100.0 * (1.0 + df["r_VNIndex"].fillna(0.0)).cumprod()
     for t in TICKERS:
@@ -159,13 +153,11 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     """Load live portfolio monitoring, stop-loss, benchmark, and scenario sheets."""
     path = _resolve_workbook(["LINH - STEP 4 UPDATE .xlsx"])
 
-    # 1. Stop-loss & daily monitoring prices (Sheet '4.2-4.3', rows 1..30)
     df_stop_raw = pd.read_excel(path, sheet_name="4.2-4.3", usecols="A:M", nrows=30)
     df_stop_raw["DATE"] = pd.to_datetime(df_stop_raw["DATE"], errors="coerce")
     df_stop = df_stop_raw.dropna(subset=["DATE", "DHG", "BMP", "GMD"]).copy()
     df_stop = df_stop.sort_values("DATE").reset_index(drop=True)
 
-    # Recompute exact cumulative drawdown from entry date (26/10/2026) and threshold status
     for t in TICKERS:
         entry_px = float(df_stop.loc[0, t])
         thresh = STOP_LOSS_THRESHOLDS[t]
@@ -176,11 +168,9 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
             "Safe - Hold",
         )
 
-    # 2. Execution lot table (Sheet '4.2-4.3', cols O:U, rows 1..6)
     df_exec = pd.read_excel(path, sheet_name="4.2-4.3", usecols="O:U", nrows=5)
     df_exec = df_exec.dropna(subset=["Stock"]).copy()
 
-    # 3. Benchmark comparison series (Sheet '4.4 Benchmark', cols A:E, rows 1..30)
     df_bench_raw = pd.read_excel(path, sheet_name="4.4 Benchmark", usecols="A:E", nrows=31)
     df_bench_raw["Ngày"] = pd.to_datetime(df_bench_raw["Ngày"], errors="coerce")
     df_bench = df_bench_raw.dropna(subset=["Ngày", "VN-INDEX"]).sort_values("Ngày").reset_index(drop=True)
@@ -190,14 +180,12 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     for t in TICKERS:
         df_bench[f"r_{t}"] = df_bench[t].pct_change()
 
-    # Enforce centralized APPROVED_WEIGHTS
     df_bench["r_Portfolio"] = sum(
         APPROVED_WEIGHTS[t] * df_bench[f"r_{t}"] for t in TICKERS
     )
     df_bench["VNIndex_100"] = 100.0 * (1.0 + df_bench["r_VNIndex"].fillna(0.0)).cumprod()
     df_bench["Portfolio_100"] = 100.0 * (1.0 + df_bench["r_Portfolio"].fillna(0.0)).cumprod()
 
-    # Mark-to-market daily portfolio value (VND) using 100-share board-lot quantities + residual cash
     lot_rows = df_exec[df_exec["Stock"].isin(TICKERS)].set_index("Stock")
     shares = {t: float(lot_rows.loc[t, "Quantity"]) for t in TICKERS}
     invested_init = sum(
@@ -211,11 +199,9 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
     df_stop["Portfolio_PnL_VND"] = df_stop["Portfolio_Value_VND"] - float(INITIAL_CAPITAL_VND)
     df_stop["Portfolio_Cum_Return"] = df_stop["Portfolio_PnL_VND"] / float(INITIAL_CAPITAL_VND)
 
-    # 4. Scenario Analysis table (Sheet 'Scenerio Analysis', cols A:F, rows 1..6)
     df_scen = pd.read_excel(path, sheet_name="Scenerio Analysis", usecols="A:F", nrows=5)
     df_scen = df_scen.dropna(subset=["Stock / Benchmark"]).copy()
 
-    # Recompute standardized weighted CAGR across Bear, Base, Bull using APPROVED_WEIGHTS
     cagr_map = {}
     for _, row in df_scen.iterrows():
         name = str(row["Stock / Benchmark"]).strip()
@@ -246,17 +232,11 @@ def load_monitoring_and_scenarios() -> Dict[str, Any]:
 
 @st.cache_data(show_spinner=False)
 def load_markowitz_frontier() -> Dict[str, Any]:
-    """Load Monte Carlo efficient frontier portfolios and covariance inputs.
-
-    Reads DHG_BMP_GMD_Markowitz_PV (1).xlsx without altering the file,
-    filters out the Row 1244 #DIV/0! boundary cell, and evaluates the Approved
-    Portfolio (58.7% / 23.2% / 18.1%) separately on the same risk-return plane.
-    """
+    """Load Monte Carlo efficient frontier portfolios and covariance inputs."""
     path = _resolve_workbook(["DHG_BMP_GMD_Markowitz_PV (1).xlsx"])
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     ws = wb["Efficient Frontier"]
 
-    # Annualized stock returns (M3:O3) and daily covariance matrix (M7:O9)
     mu_vec = np.array(
         [ws["M3"].value, ws["N3"].value, ws["O3"].value], dtype=float
     )
@@ -291,11 +271,9 @@ def load_markowitz_frontier() -> Dict[str, Any]:
         df_sim["Expected_Return"] - RISK_FREE_RATE_ANNUAL
     ) / df_sim["Volatility"]
 
-    # Reference extremes from simulation (displayed separately from Approved Portfolio)
     min_var_row = df_sim.loc[df_sim["Volatility"].idxmin()].to_dict()
     max_sharpe_row = df_sim.loc[df_sim["Sharpe_Proxy"].idxmax()].to_dict()
 
-    # Evaluate Approved Portfolio (58.7% / 23.2% / 18.1%) on the exact same frontier model
     w_approved = np.array([APPROVED_WEIGHTS[t] for t in TICKERS], dtype=float)
     approved_er = float(w_approved @ mu_vec)
     approved_vol = float(np.sqrt(w_approved @ cov_mat @ w_approved * TRADING_DAYS_PER_YEAR))
@@ -321,71 +299,105 @@ def load_markowitz_frontier() -> Dict[str, Any]:
     }
 
 
-def _format_fundamental_cell(val: Any, metric_name: str) -> str:
-    """Format mixed numeric/missing values in Main Comparison cleanly for display."""
-    if pd.isna(val) or str(val).strip() in {"", "–", "-", "n/a", "N/A"}:
-        return "—"
-    if isinstance(val, (int, float, np.number)):
-        pct_metrics = {
-            "Gross margin",
-            "Net margin",
-            "ROE",
-            "ROA",
-            "Revenue CAGR 2021–2025",
-            "Net income CAGR 2021–2025",
-        }
-        if metric_name == "Number of metrics led":
-            return f"{int(round(float(val)))}"
-        if metric_name in pct_metrics:
-            return f"{float(val) * 100:.1f}%"
-        return f"{float(val):,.2f}"
-    return str(val)
+def _to_numeric_or_nan(val: Any) -> float:
+    """Convert raw Excel cell to float or np.nan without estimating missing data."""
+    if pd.isna(val) or str(val).strip() in {"", "–", "-", "n/a", "N/A", "Missing data"}:
+        return np.nan
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return np.nan
+
+
+def _format_fundamental_cell(num_val: float, metric_name: str) -> str:
+    """Format numeric metric values cleanly; missing values always render as N/A."""
+    if pd.isna(num_val):
+        return "N/A"
+    pct_metrics = {
+        "Gross margin",
+        "Net margin",
+        "ROE",
+        "ROA",
+        "Revenue CAGR 2021–2025",
+        "Net income CAGR 2021–2025",
+    }
+    if metric_name in pct_metrics:
+        return f"{num_val * 100:.1f}%"
+    if metric_name == "Free cash flow (FCF), VND bn":
+        return f"{num_val:,.2f}"
+    return f"{num_val:,.2f}x"
 
 
 @st.cache_data(show_spinner=False)
 def load_fundamental_comparison() -> Dict[str, Any]:
-    """Load fundamental screening tables from BMP_DNP_TDH_Comparison.xlsx."""
+    """Load all four worksheets from BMP_DNP_TDH_Comparison.xlsx strictly read-only."""
     path = _resolve_workbook(["BMP_DNP_TDH_Comparison.xlsx"])
 
-    # Sheet 'Main Comparison' uses a two-row merged header (rows 3 & 4); data begins at row 5
+    # 1. Sheet 'Main Comparison' (12 metrics across 5 groups; rows 5..16)
     df_raw = pd.read_excel(path, sheet_name="Main Comparison", header=None)
-    df_main = df_raw.iloc[5:, :12].copy()
+    df_main = df_raw.iloc[5:17, :12].copy()
     df_main.columns = [
         "Group",
         "Metric",
         "Formula",
         "Better_When",
-        "BMP_FY2025",
-        "DNP_FY2025",
-        "TDH_FY2025",
-        "BMP_9M2026_Ann",
-        "DNP_9M2026_Ann",
-        "TDH_9M2026_Ann",
-        "FY2025_Leader",
-        "9M2026_Leader",
+        "BMP_FY2025_raw",
+        "DNP_FY2025_raw",
+        "TDH_FY2025_raw",
+        "BMP_9M2026_raw",
+        "DNP_9M2026_raw",
+        "TDH_9M2026_raw",
+        "FY2025_Leader_raw",
+        "9M2026_Leader_raw",
     ]
     df_main = df_main.dropna(subset=["Metric"]).reset_index(drop=True)
-    df_main["Group"] = df_main["Group"].fillna("Summary").astype(str)
 
-    value_cols = [
-        "BMP_FY2025",
-        "DNP_FY2025",
-        "TDH_FY2025",
-        "BMP_9M2026_Ann",
-        "DNP_9M2026_Ann",
-        "TDH_9M2026_Ann",
+    raw_cols = [
+        "BMP_FY2025_raw",
+        "DNP_FY2025_raw",
+        "TDH_FY2025_raw",
+        "BMP_9M2026_raw",
+        "DNP_9M2026_raw",
+        "TDH_9M2026_raw",
     ]
-    for col in value_cols:
-        df_main[col] = [
+    for col in raw_cols:
+        num_col = col.replace("_raw", "_num")
+        disp_col = col.replace("_raw", "")
+        df_main[num_col] = df_main[col].map(_to_numeric_or_nan)
+        df_main[disp_col] = [
             _format_fundamental_cell(v, m)
-            for v, m in zip(df_main[col], df_main["Metric"])
+            for v, m in zip(df_main[num_col], df_main["Metric"])
         ]
 
-    for col in ["Metric", "Formula", "Better_When", "FY2025_Leader", "9M2026_Leader"]:
-        df_main[col] = df_main[col].fillna("—").astype(str)
+    def _fmt_leader(val: Any) -> str:
+        if pd.isna(val) or str(val).strip() in {"", "–", "-", "Missing data", "n/a", "N/A"}:
+            return "N/A"
+        return str(val).strip()
 
+    df_main["FY2025_Leader"] = df_main["FY2025_Leader_raw"].map(_fmt_leader)
+    df_main["9M2026_Leader"] = df_main["9M2026_Leader_raw"].map(_fmt_leader)
+
+    # 2. Sheet 'Inputs' (Raw financial statement figures in full VND for BMP, DNP, TDH)
+    df_inp_raw = pd.read_excel(path, sheet_name="Inputs", header=None)
+
+    def _parse_company_inputs(start_row: int, ticker: str) -> pd.DataFrame:
+        blk = df_inp_raw.iloc[start_row : start_row + 17, :7].copy()
+        blk.columns = ["Item", "2021", "2022", "2023", "2024", "2025", "9M 2026"]
+        blk = blk.dropna(subset=["Item"]).reset_index(drop=True)
+        blk["Ticker"] = ticker
+        for yr in ["2021", "2022", "2023", "2024", "2025", "9M 2026"]:
+            blk[yr] = pd.to_numeric(blk[yr], errors="coerce")
+        return blk
+
+    df_inputs = pd.concat(
+        [
+            _parse_company_inputs(5, "BMP"),
+            _parse_company_inputs(26, "DNP"),
+            _parse_company_inputs(47, "TDH"),
+        ],
+        ignore_index=True,
+    )
+
+    # 3. Sheet 'Trends 2021-9M2026'
     df_trends = pd.read_excel(path, sheet_name="Trends 2021-9M2026", header=3)
-    df_trends = df_trends.dropna(subset=["Metric", "Ticker"]).reset_index(drop=True)
-
-    df_notes = pd.read_excel(path, sheet_name="Notes & Caveats", header=None)
-    notes_list = [str(x) for x in df_notes[0].dropna().tolist()]
+    df_trends = df_trends.dropna(subset=["Metric", "Ticker"]).reset_index(drop=True
