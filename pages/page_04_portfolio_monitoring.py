@@ -2281,6 +2281,489 @@ def _locate_sim_returns_df(context: dict[str, Any]) -> pd.DataFrame | None:
     return best_df if best_score >= 4 else None
 
 
+def __monitoring_risk_ratios(context: dict[str, Any]) -> dict[str, Any]:
+    """
+     or extract the four risk-adjusted ratios strictly for the actual monitoring period
+    (26/10/2026 – 04/12/2026, 28 daily observations) using `df_sim` and `_performance_ratios()`.
+    """
+    ratios_raw = context.get("_ratios_raw")
+    sec04_raw = context.get("_sec04_raw")
+    df_sim = _locate_sim_returns_df(context)
+    metrics_meta: dict[str, Any] = {}
+
+    for k, v in context.items():
+        if not k.startswith("_") and not isinstance(v, (pd.DataFrame, list, tuple, dict)):
+            metrics_meta[k] = v
+        elif k == "weights" and isinstance(v, dict):
+            metrics_meta[k] = v
+
+    for src in (ratios_raw, sec04_raw, context):
+        if isinstance(src, dict) and isinstance(src.get("metrics"), dict):
+            metrics_meta.update(src["metrics"])
+
+    result: dict[str, Any] = {}
+    for cand_k in ("ratios_sim", "sim_ratios", "metrics_sim", "sim_metrics", "monitoring_ratios", "section04_ratios"):
+        result: dict[str, Any] = {}
+    for cand_k in ("ratios_sim", "sim_ratios", "metrics_sim", "sim_metrics", "monitoring_ratios", "section04_ratios"):
+        for src in (ratios_raw, sec04_raw, context):
+            if isinstance(src, dict):
+                sub = _pick_key(src, [cand_k])
+                if sub is not None:
+                    result.update(_normalize_ratio_output(sub))
+
+    # Merge any top-level scalar ratio entries already present in metrics_meta
+    for k, v in metrics_meta.items():
+        if k not in result and v is not None:
+            result[k] = v
+
+    # Invoke `data_loader._performance_ratios` on the monitoring slice if available
+    if hasattr(data_loader, "_performance_ratios") and df_sim is not None and not df_sim.empty:
+        date_c = _pick_col(df_sim, ["Date", "date", "Trading Date", "Week", "Period"])
+        df_sim_win = _filter_to_monitoring_window(df_sim, date_c) if date_c else df_sim.copy()
+        try:
+            d = _invoke_loader_fn(
+                data_loader.compute_performance_ratios,
+                {
+                    "df_sim": df_sim_win,
+                    "df": df_sim_win,
+                    "returns_df": df_sim_win,
+                    "data": df_sim_win,
+                    "metrics": metrics_meta,
+                    "weights": APPROVED_WEIGHTS,
+                    "rf": _pick_key(metrics_meta, ["rf", "risk_free_rate", "Rf", "r_f"]),
+                    "risk_free_rate": _pick_key(metrics_meta, ["risk_free_rate", "rf", "Rf", "r_f"]),
+                },
+                ordered_fallbacks=[df_sim_win],
+            )
+            for k, v in _normalize_ratio_output(computed).items():
+                if v is not None and (k not in result or result[k] is None):
+                    result[k] = v
+        except Exception:
+            pass
+
+    sharpe = _to_float(
+        _pick_key(result, ["Sharpe Ratio", "sharpe_sim", "sharpe_ratio", "Sharpe", "sharpe"])
+    )
+    alpha = _to_pct_decimal(
+        _pick_key(result, ["Jensen's Alpha", "Jensen Alpha", "alpha_sim", "jensen_alpha", "Alpha", "alpha"]),
+        pct_point_threshold=1.5,
+    )
+    info_ratio = _to_float(
+        _pick_key(result, ["Information Ratio", "ir_sim", "information_ratio", "IR", "info_ratio"])
+    )
+    treynor = _to_float(
+        _pick_key(result, ["Treynor Ratio", "treynor_sim", "treynor_ratio", "Treynor", "treynor"])
+    )
+
+    ann_ret = _to_pct_decimal(
+        _pick_key(
+            result,
+            ["Annualized Return", "Portfolio Annualized Return", "ann_return_sim", "rp_ann", "ann_ret", "Rp"],
+        ),
+        pct_point_threshold=1.5,
+    )
+    bench_ann_ret = _to_pct_decimal(
+        _pick_key(
+            result,
+            ["Benchmark Annualized Return", "VN-Index Annualized Return", "rm_ann", "bench_ann_ret", "Rm"],
+        ),
+        pct_point_threshold=1.5,
+    )
+    ann_vol = _to_pct_decimal(
+        _pick_key(
+            result,
+            ["Annualized Volatility", "Portfolio Volatility", "volatility_sim", "vol_ann", "ann_vol", "Volatility"],
+        ),
+        pct_point_threshold=1.5,
+    )
+    beta = _to_float(
+        _pick_key(result, ["Portfolio Beta", "Beta", "beta_sim", "beta", "CAPM Beta"])
+    )
+    tracking_err = _to_pct_decimal(
+        _pick_key(
+            result,
+            ["Tracking Error", "Annualized Tracking Error", "te_sim", "tracking_error", "TE"],
+        ),
+        pct_point_threshold=1.5,
+    )
+    rf_ann = _to_pct_decimal(
+        _pick_key(result, ["Risk-Free Rate", "risk_free_rate", "rf_ann", "rf", "Rf", "r_f"]),
+        pct_point_threshold=1.5,
+    )
+    obs_count = _to_float(
+        _pick_key(result, ["obs_count", "n_obs", "observations", "trading_days", "days"])
+    )
+
+    # Fallback direct computation strictly over 26/10/2026 – 04/12/2026 if any metric is missing
+    if df_sim is not None and not df_sim.empty:
+        date_c = _pick_col(df_sim, ["Date", "date", "Trading Date", "Week", "Period"])
+        sim_win = _filter_to_monitoring_window(df_sim, date_c) if date_c else df_sim.copy()
+
+        rp_col = _pick_col(sim_win, ["r_Portfolio", "port_ret", "Daily Portfolio Return", "Portfolio Return"])
+        rm_col = _pick_col(sim_win, ["r_VNIndex", "bench_ret", "Daily Benchmark Return", "VN-Index Return"])
+
+        rp_series = pd.Series(dtype=float)
+        rm_series = pd.Series(dtype=float)
+
+        if rp_col:
+            rp_series = pd.to_numeric(sim_win[rp_col], errors="coerce")
+        elif all(_pick_col(sim_win, [f"r_{t}"]) is not None for t in APPROVED_STOCKS):
+            rp_series = sum(
+                APPROVED_WEIGHTS[t] * pd.to_numeric(sim_win[_pick_col(sim_win, [f"r_{t}"])], errors="coerce")
+                for t in APPROVED_STOCKS
+            )
+        else:
+            p100_col = _pick_col(sim_win, ["Portfolio_100_xl", "Portfolio Base 100", "Portfolio Index", "Adjusted Value"])
+            if p100_col:
+                rp_series = pd.to_numeric(sim_win[p100_col], errors="coerce").pct_change()
+
+        if rm_col:
+            rm_series = pd.to_numeric(sim_win[rm_col], errors="coerce")
+        else:
+            b100_col = _pick_col(sim_win, ["Index_100_xl", "VN-Index Base 100", "VN-Index Index", "VNINDEX"])
+            if b100_col:
+                rm_series = pd.to_numeric(sim_win[b100_col], errors="coerce").pct_change()
+
+        valid_pairs = pd.DataFrame({"rp": rp_series, "rm": rm_series}).dropna()
+        if not valid_pairs.empty:
+            if valid_pairs["rp"].abs().max() > 0.5:
+                valid_pairs["rp"] = valid_pairs["rp"] / 100.0
+            if valid_pairs["rm"].abs().max() > 0.5:
+                valid_pairs["rm"] = valid_pairs["rm"] / 100.0
+
+            n_obs = len(valid_pairs)
+            if obs_count is None:
+                obs_count = float(n_obs)
+
+            trading_days = 252.0
+            rf_used = rf_ann if rf_ann is not None else 0.035
+            if rf_ann is None:
+                rf_ann = rf_used
+
+            rp = valid_pairs["rp"].to_numpy(dtype=float)
+            rm = valid_pairs["rm"].to_numpy(dtype=float)
+
+            if ann_ret is None:
+                ann_ret = float(np.mean(rp) * trading_days)
+            if bench_ann_ret is None:
+                bench_ann_ret = float(np.mean(rm) * trading_days)
+            if ann_vol is None and n_obs >= 2:
+                ann_vol = float(np.std(rp, ddof=1) * np.sqrt(trading_days))
+            if beta is None and n_obs >= 2:
+                var_m = float(np.var(rm, ddof=1))
+                if var_m > ZERO_TOL:
+                    cov_pm = float(np.cov(rp, rm, ddof=1)[0, 1])
+                    beta = cov_pm / var_m
+            if tracking_err is None and n_obs >= 2:
+                active_d = rp - rm
+                tracking_err = float(np.std(active_d, ddof=1) * np.sqrt(trading_days))
+
+            if sharpe is None and ann_ret is not None and ann_vol is not None and ann_vol > ZERO_TOL:
+                sharpe = (ann_ret - rf_used) / ann_vol
+            if alpha is None and ann_ret is not None and bench_ann_ret is not None and beta is not None:
+                alpha = ann_ret - (rf_used + beta * (bench_ann_ret - rf_used))
+            if info_ratio is None and ann_ret is not None and bench_ann_ret is not None and tracking_err is not None and tracking_err > ZERO_TOL:
+                info_ratio = (ann_ret - bench_ann_ret) / tracking_err
+            if treynor is None and ann_ret is not None and beta is not None and abs(beta) > ZERO_TOL:
+                treynor = (ann_ret - rf_used) / beta
+
+    return {
+        "Sharpe Ratio": sharpe,
+        "Jensen's Alpha": alpha,
+        "Information Ratio": info_ratio,
+        "Treynor Ratio": treynor,
+        "Annualized Return": ann_ret,
+        "Benchmark Annualized Return": bench_ann_ret,
+        "Annualized Volatility": ann_vol,
+        "Portfolio Beta": beta,
+        "Tracking Error": tracking_err,
+        "Risk-Free Rate": rf_ann,
+        "Observations": int(obs_count) if obs_count is not None else None,
+        "df_sim": df_sim,
+    }
+
+
+def _extract_multi_period_ratios_table(
+    context: dict[str, Any], mon_ratios: dict[str, Any]
+) -> pd.DataFrame:
+    """
+    Build a clean multi-period comparison table (Historical / Optimization vs. Actual Monitoring Period)
+    if historical ratios exist in `context`, otherwise build a clean summary table of the 4 ratios.
+    """
+    _, df_comp = _find_best_dataframe(
+        context,
+        key_candidates=["df_ratios", "ratios_df", "comparison_df", "ratios_comparison", "df_period_ratios"],
+        col_hints=["Sharpe", "Treynor", "Alpha", "Information"],
+        min_col_score=2,
+        include_sim=True,
+    )
+    if df_comp is not None and not df_comp.empty:
+        return sanitize_dataframe_labels(df_comp)
+
+    pre_dict: dict[str, Any] = {}
+    for src in (context.get("_ratios_raw"), context.get("_sec04_raw"), context):
+        if isinstance(src, dict):
+            for cand in ("ratios_pre", "pre_ratios", "metrics_pre", "historical_ratios", "opt_ratios"):
+                sub = _pick_key(src, [cand])
+                if sub is not None:
+                    pre_dict.update(_normalize_ratio_output(sub))
+
+    pre_sharpe = _to_float(_pick_key(pre_dict, ["Sharpe Ratio", "sharpe_pre", "Sharpe", "sharpe"]))
+    pre_alpha = _to_pct_decimal(
+        _pick_key(pre_dict, ["Jensen's Alpha", "Jensen Alpha", "alpha_pre", "Alpha", "alpha"]),
+        pct_point_threshold=1.5,
+    )
+    pre_ir = _to_float(_pick_key(pre_dict, ["Information Ratio", "ir_pre", "IR", "info_ratio"]))
+    pre_treynor = _to_float(_pick_key(pre_dict, ["Treynor Ratio", "treynor_pre", "Treynor", "treynor"]))
+
+    has_pre = any(v is not None for v in (pre_sharpe, pre_alpha, pre_ir, pre_treynor))
+    rows = [
+        {
+            "Metric": "Sharpe Ratio",
+            "Pre-Monitoring Window": pre_sharpe,
+            "Monitoring Period (26/10–04/12/2026)": mon_ratios.get("Sharpe Ratio"),
+            "Formula / Definition": RATIO_METADATA["Sharpe Ratio"]["short"],
+        },
+        {
+            "Metric": "Jensen's Alpha",
+            "Pre-Monitoring Window": pre_alpha,
+            "Monitoring Period (26/10–04/12/2026)": mon_ratios.get("Jensen's Alpha"),
+            "Formula / Definition": RATIO_METADATA["Jensen's Alpha"]["short"],
+        },
+        {
+            "Metric": "Information Ratio",
+            "Pre-Monitoring Window": pre_ir,
+            "Monitoring Period (26/10–04/12/2026)": mon_ratios.get("Information Ratio"),
+            "Formula / Definition": RATIO_METADATA["Information Ratio"]["short"],
+        },
+        {
+            "Metric": "Treynor Ratio",
+            "Pre-Monitoring Window": pre_treynor,
+            "Monitoring Period (26/10–04/12/2026)": mon_ratios.get("Treynor Ratio"),
+            "Formula / Definition": RATIO_METADATA["Treynor Ratio"]["short"],
+        },
+    ]
+    out_df = pd.DataFrame(rows)
+    if not has_pre:
+        out_df = out_df.drop(columns=["Pre-Monitoring Window"])
+    return out_df
+
+
+def render_section_risk_adjusted_performance(context: dict[str, Any]) -> None:
+    render_section_header(
+        "4. Risk-Adjusted Performance & Historical Context",
+        "Actual Monitoring Period: 26/10/2026 – 04/12/2026 | Benchmark: VN-Index",
+    )
+
+    mon_ratios = __monitoring_risk_ratios(context)
+
+    # 4 Interactive Ratio Cards with Hover Tooltips & Conditional Colors
+    r1, r2, r3, r4 = st.columns(4, gap="medium")
+    ratio_specs = [
+        (r1, "Sharpe Ratio", "{:+.2f}"),
+        (r2, "Jensen's Alpha", "{:+.2%}"),
+        (r3, "Information Ratio", "{:+.2f}"),
+        (r4, "Treynor Ratio", "{:+.2f}"),
+    ]
+    for col_obj, metric_name, fmt_str in ratio_specs:
+        meta = RATIO_METADATA[metric_name]
+        with col_obj:
+            render_kpi_card(
+                label=metric_name,
+                value=mon_ratios.get(metric_name),
+                fmt=fmt_str,
+                date_tag="26/10/2026 – 04/12/2026",
+                subtitle=meta["short"],
+                tooltip=meta["tooltip"],
+                conditional=True,
+            )
+
+    # Supporting Risk & Return Inputs Strip
+    ann_ret = mon_ratios.get("Annualized Return")
+    bench_ret = mon_ratios.get("Benchmark Annualized Return")
+    ann_vol = mon_ratios.get("Annualized Volatility")
+    beta = mon_ratios.get("Portfolio Beta")
+    te = mon_ratios.get("Tracking Error")
+    rf = mon_ratios.get("Risk-Free Rate")
+    obs_n = mon_ratios.get("Observations")
+
+    ann_ret_str = f"{ann_ret:+.2%}" if ann_ret is not None else "—"
+    bench_ret_str = f"{bench_ret:+.2%}" if bench_ret is not None else "—"
+    ann_vol_str = f"{ann_vol:.2%}" if ann_vol is not None else "—"
+    beta_str = f"{beta:.2f}" if beta is not None else "—"
+    te_str = f"{te:.2%}" if te is not None else "—"
+    rf_str = f"{rf:.2%}" if rf is not None else "—"
+    obs_str = f"{obs_n} trading days" if obs_n is not None else "26/10 – 04/12/2026"
+
+    st.markdown(
+        f"""
+        <div style="margin-top: 12px;" class="s04-support-strip">
+            <div class="s04-support-item">
+                <span>Annualized Portfolio Return</span>
+                <strong style="color: {get_sign_color(ann_ret)};">{ann_ret_str}</strong>
+            </div>
+            <div class="s04-support-item">
+                <span>VN-Index Annualized Return</span>
+                <strong style="color: {get_sign_color(bench_ret)};">{bench_ret_str}</strong>
+            </div>
+            <div class="s04-support-item">
+                <span>Annualized Volatility</span>
+                <strong>{ann_vol_str}</strong>
+            </div>
+            <div class="s04-support-item">
+                <span>Portfolio Beta (vs. VN-Index)</span>
+                <strong>{beta_str}</strong>
+            </div>
+            <div class="s04-support-item">
+                <span>Annualized Tracking Error</span>
+                <strong>{te_str}</strong>
+            </div>
+            <div class="s04-support-item">
+                <span>Risk-Free Rate (Annualized)</span>
+                <strong>{rf_str}</strong>
+            </div>
+            <div class="s04-support-item">
+                <span>Monitoring Sample Window</span>
+                <strong>{html.escape(obs_str)}</strong>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    # Interactive Visual Bar Chart of Monitoring Risk-Adjusted Ratios
+    ratio_names = ["Sharpe Ratio", "Jensen's Alpha (%)", "Information Ratio", "Treynor Ratio"]
+    raw_vals = [
+        mon_ratios.get("Sharpe Ratio"),
+        (mon_ratios.get("Jensen's Alpha") * 100.0) if mon_ratios.get("Jensen's Alpha") is not None else None,
+        mon_ratios.get("Information Ratio"),
+        mon_ratios.get("Treynor Ratio"),
+    ]
+    if HAS_PLOTLY and any(v is not None for v in raw_vals):
+        plot_names = [n for n, v in zip(ratio_names, raw_vals) if v is not None]
+        plot_vals = [float(v) for v in raw_vals if v is not None]
+        bar_colors = [get_sign_color(v) for v in plot_vals]
+        text_labels = [
+            f"{v:+.2f}%" if "Alpha" in n else f"{v:+.2f}"
+            for n, v in zip(plot_names, plot_vals)
+        ]
+
+        fig_ratios = go.Figure(
+            data=[
+                go.Bar(
+                    x=plot_names,
+                    y=plot_vals,
+                    marker_color=bar_colors,
+                    text=text_labels,
+                    textposition="outside",
+                    cliponaxis=False,
+                    hovertemplate="<b>%{x}</b><br>Value: %{text}<extra></extra>",
+                )
+            ]
+        )
+        fig_ratios.add_hline(y=0.0, line_width=1.2, line_color=COLOR_NAVY)
+        fig_ratios.update_layout(
+            title=dict(
+                text="Risk-Adjusted Performance Summary (26/10/2026 – 04/12/2026)",
+                font=dict(size=14, color=COLOR_NAVY),
+                x=0.0,
+            ),
+            height=290,
+            margin=dict(l=16, r=16, t=42, b=16),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor=COLOR_WHITE,
+            yaxis=dict(title="Ratio / Percentage Points", gridcolor=BORDER_SUBTLE, zeroline=False),
+            xaxis=dict(title="", gridcolor=BORDER_SUBTLE),
+            showlegend=False,
+        )
+        st.plotly_chart(fig_ratios, use_container_width=True)
+
+    # Collapsed Expander: Multi-Period Comparison & Underlying Daily Return Inputs
+    with st.expander("View Multi-Period Ratio Comparison & Underlying Inputs", expanded=False):
+        st.caption(
+            "Risk-adjusted performance metrics evaluated across the actual monitoring period (26/10/2026 – 04/12/2026) "
+            "and historical reference window."
+        )
+        comp_df = _extract_multi_period_ratios_table(context, mon_ratios)
+        if not comp_df.empty:
+            signed_comp = _detect_signed_columns(comp_df)
+            for col in comp_df.columns:
+                if any(k in col.lower() for k in ("monitoring", "pre-monitoring", "difference", "26/10")):
+                    if col not in signed_comp:
+                        signed_comp.append(col)
+            st.dataframe(
+                style_financial_dataframe(
+                    comp_df,
+                    signed_cols=signed_comp,
+                    format_map=_infer_format_map(comp_df),
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        df_sim = mon_ratios.get("df_sim")
+        if isinstance(df_sim, pd.DataFrame) and not df_sim.empty and _nested_toggle(
+            "View Daily Return Series Used for Ratios (26/10/2026 – 04/12/2026)",
+            key="s04_toggle_ratio_daily_returns",
+        ):
+            date_c = _pick_col(df_sim, ["Date", "date", "Trading Date", "Week", "Period"])
+            sim_disp = _filter_to_monitoring_window(df_sim, date_c) if date_c else df_sim.copy()
+            if date_c:
+                sim_disp[date_c] = _format_date_display(sim_disp[date_c])
+            sim_disp = sim_disp.drop(columns=["_ts"], errors="ignore")
+            st.dataframe(
+                style_financial_dataframe(
+                    sim_disp,
+                    signed_cols=_detect_signed_columns(sim_disp),
+                    format_map=_infer_format_map(sim_disp),
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
+# ==============================================================================
+# 8. HERO BANNER & PAGE ENTRY POINT
+# ==============================================================================
+def render_hero_banner() -> None:
+    st.markdown(
+        """
+        <div class="s04-hero">
+            <div class="s04-hero-badge">Section 04 &bull; Portfolio Monitoring &amp; Risk-Adjusted Performance</div>
+            <h1>Group 6 Portfolio Advisory Dashboard</h1>
+            <p class="s04-hero-meta">
+                MBA BUS520 &nbsp;|&nbsp; Actual Monitoring Period: 26/10/2026 – 04/12/2026 &nbsp;|&nbsp; Data as of: 04/12/2026
+            </p>
+            <div class="s04-pill-row">
+                <span class="s04-pill">Initial Capital: VND 5,000,000,000</span>
+                <span class="s04-pill">Approved Mandate: DHG 58.7% &bull; BMP 23.2% &bull; GMD 18.1%</span>
+                <span class="s04-pill">Benchmark: VN-Index</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_section04_page() -> None:
+    """Main entry point for Section 04 – Portfolio Monitoring & Risk-Adjusted Performance."""
+    inject_section04_styles()
+    render_hero_banner()
+
+    context = load_section04_context()
+    raw_perf_df = _locate_performance_df(context)
+
+    render_overview_and_benchmark(context, raw_perf_df)
+    render_section_holdings_and_stoploss(context)
+    render_section_risk_adjusted_performance(context)
+
+
+main = render_section04_page
+render = render_section04_page
+
+
+if __name__ == "__main__":
+    render_section04_page()
 def _compute_monitoring_risk_ratios(context: dict[str, Any]) -> dict[str, Any]:
     """
     Compute or extract the four risk-adjusted ratios strictly for the actual monitoring period
@@ -2303,7 +2786,7 @@ def _compute_monitoring_risk_ratios(context: dict[str, Any]) -> dict[str, Any]:
 
     result: dict[str, Any] = {}
     for cand_k in ("ratios_sim", "sim_ratios", "metrics_sim", "sim_metrics", "monitoring_ratios", "section04_ratios"):
-        sub =for src in (ratios_raw, sec04_raw, context):
+        for src in (ratios_raw, sec04_raw, context):
             if isinstance(src, dict):
                 sub = _pick_key(src, [cand_k])
                 if sub is not None:
@@ -2758,6 +3241,9 @@ def render_section04_page() -> None:
 
 main = render_section04_page
 render = render_section04_page
+render_page = render_section04_page
+render_section = render_section04_page
+show = render_section04_page
 
 
 if __name__ == "__main__":
